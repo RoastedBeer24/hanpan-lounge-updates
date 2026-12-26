@@ -1,0 +1,1774 @@
+/* 배드민턴 — realtime side-view badminton, singles (1:1) or doubles (2:2).
+   Shuttle physics: quadratic drag (terminal ≈ 7 m/s) → fast off the racket, then slows and drops steeply.
+   Controls: ◀ ▶ move, 점프, 스윙. The shot is picked by the contact height + the held direction
+   (▶ toward the net = 스매시/드라이브/헤어핀, ◀ = 드롭/리프트, none = 클리어/리프트); swing timing sets the quality.
+   Rally scoring (21 or 11, win by 2, cap 30/15), 1 game or best of 3. Serve: rally winner serves, court by score parity.
+   Local: me + AI (one human per phone). Online: host-authoritative shuttle + referee; guests simulate their own
+   player (position/jump) and publish it with swing counters; the host streams a snapshot ~30 Hz. */
+(function () {
+  'use strict';
+  const L = window.Lounge, U = L.util;
+
+  /* ---------- world (metres): x along the court (net at 0), y height ---------- */
+  const HL = 6.7, NETH = 1.55, SSL = 1.98, DLS = 5.94, G = 9.8, K = 0.2, SUB = 1 / 240;
+  const SW_END = 0.34, SW_WIN = 0.27, SW_IDEAL = 0.1;
+  const CD_PT = 1.1, CD_NUM = 1.0;
+  const SG = (t) => (t === 0 ? -1 : 1);          // side sign: team 0 on the left (x < 0)
+  const FW = (t) => -SG(t);                       // forward = toward the net
+  const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+  const fin = (v) => typeof v === 'number' && isFinite(v);
+  const r2 = (v) => Math.round(v * 100) / 100;
+  const SHOTS = ['클리어', '리프트', '드롭', '스매시', '드라이브', '헤어핀', '하이 서브', '숏 서브'];
+  const SI = { clear: 0, lift: 1, drop: 2, smash: 3, drive: 4, net: 5, hs: 6, ss: 7 };
+  const SPEC = [
+    { v: [23, 25], d: [5.4, 6.3], m: 'high' },        // clear
+    { v: [19, 21, 23], d: [5.0, 6.2], m: 'high' },    // lift
+    { v: [7, 9, 11, 13], d: [1.1, 2.4], m: 'low' },   // drop
+    { v: [29], d: [3.0, 5.6], m: 'smash' },            // smash
+    { v: [17, 19], d: [3.4, 5.4], m: 'low' },          // drive
+    { v: [3.5, 4.5, 5.5, 7, 9], d: [0.35, 1.3], m: 'low' }, // net (hairpin)
+    { v: [16, 18, 20], d: [4.8, 6.3], m: 'high' },     // high serve
+    { v: [5, 6, 7, 8.5, 10], d: [2.15, 2.8], m: 'low' }, // short serve
+  ];
+  const WHY = ['', '네트에 걸림', '못 넘김', '아웃', '서브 범위 밖', '못 받음', '시간 초과'];
+  const DIFF = {
+    // spd 발, react 반응, pos 자리 오차, tn 스윙 타이밍 흔들림, miss/sm 실수·스매시 못 받기, smash/drop/net 기술 성향,
+    // short 숏 서브, noise 판단 흔들림, read 상대 자리 읽기, first 첫 기회에 바로 치기(쉬움)
+    1: { spd: 3.8, react: 0.3, pos: 0.4, tn: 0.07, miss: 0.2, sm: 0.6, smash: 0.15, drop: 0.2, net: 0.3, jump: false, short: 0.3, lead: 0.12, noise: 0.9, read: 0.3, first: true },
+    2: { spd: 4.7, react: 0.18, pos: 0.2, tn: 0.04, miss: 0.1, sm: 0.45, smash: 0.35, drop: 0.25, net: 0.45, jump: true, short: 0.45, lead: 0.11, noise: 0.5, read: 0.7 },
+    3: { spd: 5.5, react: 0.1, pos: 0.08, tn: 0.016, miss: 0.04, sm: 0.33, smash: 0.55, drop: 0.3, net: 0.6, jump: true, short: 0.6, lead: 0.105, noise: 0.25, read: 1.1 },
+  };
+  const LV_KO = { 1: '쉬움', 2: '보통', 3: '어려움' };
+
+  /* ---------- 효과음(2026-12-15, ElevenLabs 생성 → tools/badminton_sfx.py로 손질 → app/assets/badminton/sfx/<키>.ogg, 듣기 tools/badminton_sfx_preview.html) ----------
+     공용 AudioContext 하나(모든 판이 같이 씀 — 판마다 새로 만들던 옛 smashSnd 대신). 첫 터치 · 키 입력 때 깨움(아이폰은 제스처 안에서 resume해야 소리 남).
+     소리마다 겹침 상한 · 종류별 간격(하나 공유하던 40ms 간격 때문에 스윙 직후 타격음이 빠지던 것), 높낮이 살짝 흔들기, 효과음 크기 · 끔(L.audio.sfx) 존중.
+     file:// 은 fetch가 막혀 <audio> 요소로. 못 불러왔거나 아직이면 false → 부른 쪽이 core 합성음(api.sfx)으로 대신 */
+  const SND = { dir: 'assets/badminton/sfx/', ac: null, buf: {}, live: {}, last: {}, el: typeof location !== 'undefined' && location.protocol === 'file:' };
+  const SND_KEYS = ['hit_clear', 'hit_drive', 'hit_drop', 'hit_net', 'hit_smash', 'serve_short', 'serve_high', 'swing', 'net', 'land', 'step', 'jump_land', 'crowd_clap', 'crowd_murmur', 'crowd_cheer'];
+  const SND_GAP = { swing: 70, step: 150, jump_land: 150, land: 90, net: 120, crowd_clap: 600, crowd_murmur: 2500, crowd_cheer: 2500 };   // ms, 없으면 25
+  const SND_MAXV = 3;
+  const sndVol = () => { try { return L.audio && L.audio.sfx ? L.audio.sfx() : 0.6; } catch (e) { return 0.6; } };
+  function sndAC() {
+    if (SND.el) return null;
+    try { if (!SND.ac) { const C = window.AudioContext || window.webkitAudioContext; if (C) SND.ac = new C(); } } catch (e) { SND.ac = null; }
+    return SND.ac;
+  }
+  function sndWake() { const a = SND.ac; if (a && a.state === 'suspended') { try { const p = a.resume(); if (p && p.catch) p.catch(() => {}); } catch (e) {} } }
+  function sndGet(k) {
+    if (k in SND.buf) return;
+    if (SND.el) {
+      try { const a = new Audio(); a.preload = 'auto'; a.addEventListener('error', () => { SND.buf[k] = null; }); a.src = SND.dir + k + '.ogg'; SND.buf[k] = a; } catch (e) { SND.buf[k] = null; }
+      return;
+    }
+    const a = sndAC(); if (!a || typeof fetch !== 'function') { SND.buf[k] = null; return; }
+    SND.buf[k] = 'wait';
+    fetch(SND.dir + k + '.ogg').then((r) => { if (!r.ok) throw new Error(r.status); return r.arrayBuffer(); })
+      .then((ab) => new Promise((res, rej) => { const p = a.decodeAudioData(ab, res, rej); if (p && p.then) p.then(res, rej); }))
+      .then((b) => { SND.buf[k] = b; }, () => { SND.buf[k] = null; });
+  }
+  const sndLoad = () => { try { SND_KEYS.forEach(sndGet); } catch (e) {} };
+  /* 한 번 재생: gain 배율 · rate 높낮이. 간격 안이면 조용히 true(대신 소리도 안 냄), 준비 안 됐으면 false */
+  function sndPlay(k, gain, rate) {
+    const v = sndVol() * (gain == null ? 1 : gain); if (v <= 0) return true;
+    const b = SND.buf[k];
+    if (!b || b === 'wait') { if (!(k in SND.buf)) sndGet(k); return false; }
+    const now = performance.now();
+    if (now - (SND.last[k] || -1e9) < (SND_GAP[k] || 25)) return true;
+    SND.last[k] = now;
+    const pr = (rate || 1) * (0.96 + Math.random() * 0.08);
+    const live = SND.live[k] || (SND.live[k] = []);
+    if (SND.el) {
+      if (b.error || b.readyState < 2) return false;
+      try {
+        // 소리마다 요소 SND_MAXV개를 만들어 돌려 씀(재생마다 복제하면 미디어 플레이어가 쌓여 브라우저가 막음)
+        if (live.length < SND_MAXV) live.push(live.length ? b.cloneNode() : b);
+        const c = live[(live.i = ((live.i | 0) + 1) % live.length)];
+        try { c.pause(); c.currentTime = 0; } catch (e) {}
+        c.volume = Math.min(1, v); c.preservesPitch = false; c.playbackRate = pr;
+        const q = c.play(); if (q && q.catch) q.catch(() => {});
+      } catch (e) { return false; }
+      return true;
+    }
+    const a = SND.ac; if (!a) return false;
+    sndWake();
+    try {
+      const src = a.createBufferSource(), g = a.createGain();
+      src.buffer = b; src.playbackRate.value = pr; g.gain.value = Math.min(1, v);
+      src.connect(g); g.connect(a.destination);
+      while (live.length >= SND_MAXV) { const o = live.shift(); try { o.g.gain.setTargetAtTime(0, a.currentTime, 0.015); o.src.stop(a.currentTime + 0.08); } catch (e) {} }
+      const it = { src, g }; live.push(it);
+      src.onended = () => { const i = live.indexOf(it); if (i >= 0) live.splice(i, 1); };
+      src.start();
+    } catch (e) { return false; }
+    return true;
+  }
+  /* 판을 닫을 때: 울리는 소리를 끊고 컨텍스트는 재워 둠(다음 판이 다시 씀 — 닫으면 버퍼를 다시 풀어야 함) */
+  function sndStop() {
+    for (const k in SND.live) for (const o of SND.live[k].splice(0)) { try { if (o.src) o.src.stop(); else o.pause(); } catch (e) {} }
+    try { if (SND.ac && SND.ac.state === 'running') { const p = SND.ac.suspend(); if (p && p.catch) p.catch(() => {}); } } catch (e) {}
+  }
+
+  /* ---------- scoring (pure) ---------- */
+  const other = (s, t, seat) => (s.np === 4 ? (seat === t ? t + 2 : t) : t);
+  function receiver(s) {
+    const o = 1 - s.st, even = s.sc[s.st] % 2 === 0;
+    return even ? s.rc[o] : other(s, o, s.rc[o]);
+  }
+  function point(s0, w, why, rl) {
+    const s = JSON.parse(JSON.stringify(s0));
+    if (!s.k) s.k = [[0, 0, 0], [0, 0, 0]];   // stats per side: points, points on own serve, winners (opponent could not reach)
+    s.k[w][0]++; if (s.st === w) s.k[w][1]++; if ((why | 0) === 5) s.k[w][2]++;
+    s.sc[w]++; s.seq++; s.lg = w; s.why = why | 0; s.rl = rl | 0; s.mx = Math.max(s.mx | 0, rl | 0); s.ng = 0;
+    const a = s.sc[w], b = s.sc[1 - w];
+    if ((a >= s.to && a - b >= 2) || a >= s.cap) {
+      s.g[w]++; s.ng = 1;
+      if (s.g[w] >= (s.bo === 3 ? 2 : 1)) { s.ph = 'done'; s.w = w; return s; }
+      s.gn++; s.sc = [0, 0]; s.st = w; s.rc = [0, 1]; s.sv = s.rc[w];
+      return s;
+    }
+    if (s.st === w) {
+      if (s.np === 4) s.rc[w] = other(s, w, s.rc[w]); // server switches court, keeps serving
+    } else {
+      s.st = w;
+      s.sv = s.sc[w] % 2 === 0 ? s.rc[w] : other(s, w, s.rc[w]);
+    }
+    return s;
+  }
+  function init(players, opts) {
+    const o = opts || {};
+    const np = o.fmt === 'd' ? 4 : 2;
+    const to = o.to === 11 ? 11 : 21;
+    const n = [];
+    for (let i = 0; i < np; i++) n.push(String((players[i] && players[i].name) || ('봇 ' + (i + 1))).slice(0, 10));
+    const st = U.rand(2);
+    return { rid: 1 + U.rand(99999), n, np, to, cap: to === 11 ? 15 : 30, bo: o.bo === 3 ? 3 : 1,
+      sc: [0, 0], g: [0, 0], gn: 1, st, rc: [0, 1], sv: st, seq: 1, lg: -1, why: 0, rl: 0, mx: 0, ng: 0, ph: 'play', w: -1 };
+  }
+  function result(s) {
+    const r = result0(s);
+    if (r) try {
+      const K = s.k || [[0, 0, 0], [0, 0, 0]], P = s.n.map((x, i) => i % 2);
+      r.stats = [
+        { label: '총 득점', values: P.map((t) => String(K[t][0])) },
+        { label: '서브권 득점', values: P.map((t) => String(K[t][1])) },
+        { label: '위닝샷', values: P.map((t) => String(K[t][2])) },
+        { label: '최장 랠리 (경기)', values: P.map(() => (s.mx | 0) + '회') },
+      ];
+    } catch (e) {}
+    return r;
+  }
+  function result0(s) {
+    if (!s || s.ph !== 'done' || !(s.w === 0 || s.w === 1)) return null;
+    const tn = (t) => s.np === 4 ? s.n[t] + '·' + s.n[t + 2] : s.n[t];
+    const winners = s.np === 4 ? [s.w, s.w + 2] : [s.w];
+    const sc = s.bo === 3 ? '게임 ' + s.g[0] + ' : ' + s.g[1] + ' (마지막 ' + s.sc[0] + ' : ' + s.sc[1] + ')' : s.sc[0] + ' : ' + s.sc[1];
+    return { winners, title: tn(s.w) + ' 승리!', text: tn(0) + ' ' + sc + ' ' + tn(1) + ' · 최장 랠리 ' + (s.mx | 0) + '회' };
+  }
+
+  /* ---------- shuttle ---------- */
+  /* one step; returns 'net' | 'land' | null */
+  function stepB(b, h) {
+    const v = Math.hypot(b.vx, b.vy);
+    b.vx += -K * v * b.vx * h; b.vy += (-G - K * v * b.vy) * h;
+    const px = b.x;
+    b.x += b.vx * h; b.y += b.vy * h;
+    if (!b.net && px * b.x <= 0 && px !== b.x && b.y < NETH && b.y > 0) {
+      b.net = 1; b.x = px >= 0 ? 0.05 : -0.05; b.vx = -b.vx * 0.08; b.vy = Math.min(b.vy, 0) * 0.3;
+      return 'net';
+    }
+    if (b.y <= 0) { b.y = 0; return 'land'; }
+    return null;
+  }
+  function flight(x0, y0, vx, vy) {
+    const b = { x: x0, y: y0, vx, vy, net: 0 }; let apex = y0, cleared = true;
+    for (let t = 0; t < 5; t += 1 / 120) {
+      const e = stepB(b, 1 / 120);
+      if (b.y > apex) apex = b.y;
+      if (e === 'net') cleared = false;
+      if (e === 'land') break;
+    }
+    return { x: b.x, apex, cleared };
+  }
+  /* aim a shot of type ti from (x0,y0) for team; q = timing quality 0..1; rnd = random fn */
+  function makeShot(ti, x0, y0, team, q, rnd, dbl, pow, aim) {
+    const sp = SPEC[ti], f = FW(team);
+    let d = sp.d[0] + (sp.d[1] - sp.d[0]) * (fin(aim) ? clamp(aim + (rnd() - 0.5) * 0.3, 0, 1) : rnd()); // aim: AI placement (0 short end … 1 deep end)
+    if (ti === SI.hs && dbl) d = Math.min(d, 5.75);
+    d += (rnd() - 0.5) * 2 * (1 - q) * 2.0;
+    if (q < 0.3 && rnd() < 0.5) d += (rnd() < 0.5 ? -1 : 1) * (1.2 + rnd());
+    const xt = f * d;
+    const vs = sp.m === 'smash' ? [sp.v[0] * (0.8 + 0.22 * q) * (pow || 1)] : sp.v;
+    let best = null;
+    for (const v of vs) {
+      const a0 = sp.m === 'smash' ? -55 : -30, a1 = sp.m === 'smash' ? 8 : 82;
+      for (let a = a0; a <= a1; a += 1.5) {
+        const r = a * Math.PI / 180, vx = f * v * Math.cos(r), vy = v * Math.sin(r);
+        const fl = flight(x0, y0, vx, vy);
+        let c = Math.abs(fl.x - xt) + (fl.cleared ? 0 : 12);
+        if (sp.m === 'high') c += Math.max(0, 5 - fl.apex) * 0.6;
+        else c += fl.apex * 0.06;
+        if (!best || c < best.c) best = { c, vx, vy };
+      }
+    }
+    // bad timing: the shuttle comes off flatter/weaker than meant
+    const k = q < 0.3 ? 0.88 + 0.1 * rnd() : 1;
+    return { vx: best.vx * k, vy: best.vy * k };
+  }
+  function shotType(y, dir) {
+    if (y >= 2.3) return dir > 0 ? SI.smash : dir < 0 ? SI.drop : SI.clear;
+    if (y >= 1.5) return dir > 0 ? SI.drive : dir < 0 ? SI.drop : SI.clear;
+    return dir > 0 ? SI.net : SI.lift;
+  }
+  const timingQ = (sw) => clamp(1 - Math.abs(sw - SW_IDEAL) / 0.16, 0.15, 1);
+
+  /* ---------- world ---------- */
+  function newWorld(s) {
+    const np = s.np, pl = [];
+    for (let i = 0; i < np; i++) {
+      const t = i % 2, back = i >= 2;
+      pl.push({ x: SG(t) * (back ? 4.6 : 2.6), y: 0, vx: 0, vy: 0, mv: 0, sw: -1, sd: 0, cool: 0, spd: 5, jq: 0, rm: false });
+    }
+    const W = { b: { x: 0, y: 1, vx: 0, vy: 0, net: 0 }, pl, ph: 'wait', srv: s.sv, rcv: receiver(s), lt: -1, sv: false,
+      rl: 0, hc: 0, ht: -1, hq: 1, hs: -1, t: 0, ft: 0, np, dbl: np === 4, land: null,
+      rid: s.rid | 0, rs: (Math.imul(s.rid | 0, 9973) + Math.imul(s.seq | 0, 7919) + 17) | 0 };
+    // server & receiver start in the service area
+    W.pl[W.srv].x = SG(W.srv % 2) * 2.5; W.pl[W.rcv].x = SG(W.rcv % 2) * 3.0;
+    if (np === 4) { const m = (W.srv + 2) % 4, r = (W.rcv + 2) % 4; W.pl[m].x = SG(m % 2) * 4.6; W.pl[r].x = SG(r % 2) * 4.6; }
+    holdB(W);
+    return W;
+  }
+  function holdB(W) {
+    const p = W.pl[W.srv], t = W.srv % 2;
+    W.b.x = p.x + FW(t) * 0.38; W.b.y = 0.95 + p.y; W.b.vx = 0; W.b.vy = 0; W.b.net = 0;
+  }
+  function bounds(W, s) {
+    const t = s % 2, sg = SG(t);
+    let a = 0.35, b = 7.1;
+    if (W.ph === 'wait') { if (s === W.srv) { a = 2.1; b = 4.0; } else if (s === W.rcv) { a = 2.1; b = 5.2; } }
+    return sg < 0 ? [-b, -a] : [a, b];
+  }
+  function inReach(p, t, b) {
+    const dx = (b.x - p.x) * FW(t), dy = b.y - p.y;
+    return dx > -0.55 && dx < 1.25 && dy > 0.1 && dy < 2.85 && b.x * SG(t) > -0.05;
+  }
+  const canHit = (W, s) => W.ph === 'fly' && W.lt !== s % 2 && (!W.sv || s === W.rcv);
+  function serve(W, s, dir, hooks, rnd) {
+    if (W.ph !== 'wait' || s !== W.srv) return false;
+    const t = s % 2, ti = dir > 0 ? SI.ss : SI.hs, p = W.pl[s];
+    holdB(W);
+    const v = makeShot(ti, W.b.x, W.b.y, t, 0.92, rnd || rngOf(W, 'rs'), W.dbl);
+    W.b.vx = v.vx; W.b.vy = v.vy; W.b.net = 0;
+    W.ph = 'fly'; W.lt = t; W.sv = true; W.rl = 1; W.ft = 0;
+    W.hc = (W.hc + 1) % 1000; W.ht = ti; W.hq = 1; W.hs = s;
+    p.sw = 0.12; p.sd = dir;
+    for (let i = 0; i < W.np; i++) if (i % 2 === t) W.pl[i].cool = 0.3;
+    if (hooks && hooks.hit) hooks.hit(s, ti, 1);
+    return true;
+  }
+  function doHit(W, s, hooks, rnd) {
+    const p = W.pl[s], t = s % 2, b = W.b;
+    const q = timingQ(p.sw);
+    const ti = shotType(b.y, p.sd);
+    const pow = p.y > 0.25 ? 1.1 : 1;
+    const v = makeShot(ti, b.x, b.y, t, q, rnd || rngOf(W, 'rs'), W.dbl, pow, p.aim);
+    p.aim = null;
+    b.vx = v.vx; b.vy = v.vy; b.net = 0;
+    W.lt = t; W.sv = false; W.rl++; W.ft = 0;
+    W.hc = (W.hc + 1) % 1000; W.ht = ti; W.hq = q; W.hs = s;
+    for (let i = 0; i < W.np; i++) if (i % 2 === t) W.pl[i].cool = 0.3;
+    if (hooks && hooks.hit) hooks.hit(s, ti, q);
+  }
+  function judge(W) {
+    const x = W.b.x, side = x < 0 ? 0 : 1, H = W.lt, O = 1 - H;
+    if (side === H) return { w: O, why: W.b.net ? 1 : 2 };
+    if (Math.abs(x) > HL) return { w: O, why: 3 };
+    if (W.sv) { const d = Math.abs(x); if (d < SSL || d > (W.dbl ? DLS : HL)) return { w: O, why: 4 }; }
+    return { w: H, why: 5 };
+  }
+  /* advance dt. live=false: guest (no referee/hits). hooks: hit(s,ti,q), net(), land(x,in), point(r), ctl(s)->bool */
+  function simulate(W, dt, hooks, live) {
+    if (!(dt > 0)) return;
+    const n = Math.min(400, Math.max(1, Math.ceil(dt / SUB))), h = dt / n;
+    for (let i = 0; i < n; i++) {
+      W.t += h;
+      for (let s = 0; s < W.np; s++) {
+        const p = W.pl[s];
+        if (p.cool > 0) p.cool -= h;
+        if (p.sw >= 0) { p.sw += h; if (p.sw > SW_END) p.sw = -1; }
+        if (p.rm) continue; // remote player: position comes from the network
+        const tv = clamp(p.mv, -1, 1) * p.spd, acc = 38 * h;
+        p.vx += clamp(tv - p.vx, -acc, acc);
+        const bd = bounds(W, s);
+        p.x = clamp(p.x + p.vx * h, bd[0], bd[1]);
+        if (p.x <= bd[0] || p.x >= bd[1]) p.vx = 0;
+        if (p.y > 0 || p.vy > 0) { p.vy -= G * h; p.y += p.vy * h; if (p.y <= 0) { p.y = 0; p.vy = 0; } }
+      }
+      if (W.ph === 'wait') { holdB(W); continue; }
+      if (W.ph !== 'fly' || !live) continue;
+      W.ft += h;
+      const e = stepB(W.b, h);
+      if (e === 'net' && hooks && hooks.net) hooks.net();
+      if (e === 'land' || W.ft > 14) {
+        W.ph = 'dead';
+        const r = W.ft > 14 ? { w: 1 - W.lt, why: 6 } : judge(W);
+        W.land = { x: W.b.x, ok: r.w === W.lt };
+        if (hooks && hooks.land) hooks.land(W.b.x, r.w === W.lt);
+        if (hooks && hooks.point) hooks.point(r, W.rl);
+        continue;
+      }
+      for (let s = 0; s < W.np; s++) {
+        const p = W.pl[s];
+        if (p.sw < 0 || p.sw > SW_WIN || p.cool > 0 || !canHit(W, s)) continue;
+        if (!inReach(p, s % 2, W.b)) continue;
+        doHit(W, s, hooks);
+        break;
+      }
+    }
+  }
+  function startSwing(W, s, dir, hooks) {
+    const p = W.pl[s];
+    if (W.ph === 'wait' && s === W.srv) return serve(W, s, dir, hooks);
+    if (p.sw >= 0 && p.sw < SW_END - 0.06) return false;
+    p.sw = 0; p.sd = dir;
+    return true;
+  }
+  function jump(p) { if (p.y <= 0 && p.vy <= 0) { p.vy = 4.3; return true; } return false; }
+
+  /* ---------- 도트 그림(2026-12-15, PixelLab 사이드뷰 선수 · tools/badminton_px_atlas.py → app/assets/badminton/px/atlas.png + atlas.js) ----------
+     선수 둘(남 · 여 — 단식은 같은 성별끼리, 복식은 혼합)을 동작별 칸으로. 셔츠는 가림판(아래 절반)에 선수 색을 곱해 덮음 — getImageData를 안 써서 file:// 에서도 됨.
+     못 불러오면 PXA.ok = false → 선수는 옛 코드 그림(drawPlayer). 배경 · 셔틀 · 먼지는 코드로 찍는 도트라 늘 있음 */
+  const FIG = 60, PH = 1.8;   // 선수 그림 키(도트) = 1.8 m
+  const PXA = { ok: false, img: null, m: null, p: null, tint: {} };
+  function pxaLoad() {
+    if (PXA.p || typeof Image === 'undefined' || typeof document === 'undefined') return PXA.p;
+    PXA.p = Promise.all([
+      globalThis.BADMINTON_PX ? Promise.resolve(globalThis.BADMINTON_PX) : new Promise((ok, no) => {
+        const sc = document.createElement('script'); sc.src = 'assets/badminton/px/atlas.js';
+        sc.onload = () => (globalThis.BADMINTON_PX ? ok(globalThis.BADMINTON_PX) : no(new Error('atlas.js'))); sc.onerror = no; document.head.appendChild(sc);
+      }),
+      new Promise((ok, no) => { const im = new Image(); im.onload = () => ok(im); im.onerror = no; im.src = 'assets/badminton/px/atlas.png'; }),
+    ]).then(([m, im]) => { PXA.m = m; PXA.img = im; PXA.ok = true; }).catch(() => { PXA.ok = false; PXA.p = null; });
+    return PXA.p;
+  }
+  /* 선수 색 셔츠 판(아틀라스 위 절반과 같은 좌표): 가림판 회색 × 색, 가림판 모양으로 오려냄 */
+  function pxaTint(col) {
+    const key = String(col || '#aaaaaa');
+    if (PXA.tint[key]) return PXA.tint[key];
+    const m = PXA.m, c = document.createElement('canvas'); c.width = m.w; c.height = m.mh;
+    const g = c.getContext('2d');
+    g.drawImage(PXA.img, 0, -m.mh);
+    g.globalCompositeOperation = 'multiply'; g.fillStyle = key; g.fillRect(0, 0, m.w, m.mh);
+    g.globalCompositeOperation = 'destination-in'; g.drawImage(PXA.img, 0, -m.mh);
+    return (PXA.tint[key] = c);
+  }
+  /* 셔틀콕 도트(2026-12-15 다시 그림): 코르크(둥근 머리 + 색 띠) · 깃털 치마(코르크에서 넓어지는 원뿔, 깃대 줄 · 끝 테) · 어두운 테두리.
+     32방향으로 미리 돌려 둠(최근접). 0번 = 코르크가 오른쪽(화면 각 0), 각은 화면 기준(아래 +) */
+  let SHR = null;
+  function shuttleSprites() {
+    if (SHR) return SHR;
+    SHR = [];
+    const N = 15, C = 7, ND = 32;
+    // 셔틀 모양(국소 좌표 u: 코르크 끝 +4 … 치마 끝 −5, v: 가로)
+    const col = (u, v) => {
+      const av = Math.abs(v);
+      if (u > 1.2) { if ((u - 1.2) * (u - 1.2) / 6.5 + v * v / 2.6 <= 1) return u > 2.6 ? '#f0e2c2' : '#c9963f'; return null; }   // 코르크(끝은 크림, 이음매는 주황 띠)
+      if (u < 1.3 && u >= -5.2) {
+        const half = 1.15 + (1.3 - u) * 0.5;   // 치마 폭: 코르크에서 끝으로 넓어짐
+        if (av > half) return null;
+        if (u < -4.4) return '#b9b2a3';           // 끝 테
+        if (av > half - 0.9) return '#ddd7c9';    // 바깥 깃털(그늘)
+        return Math.round(u * 1.4) % 2 ? '#fbf8f0' : '#efeadf';   // 깃털 결
+      }
+      return null;
+    };
+    for (let a = 0; a < ND; a++) {
+      const ang = a * 2 * Math.PI / ND, ca = Math.cos(ang), sa = Math.sin(ang);
+      const c = document.createElement('canvas'); c.width = N; c.height = N;
+      const g = c.getContext('2d'), on = new Set();
+      for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+        const dx = x - C, dy = y - C, u = dx * ca + dy * sa + 0.5, v = -dx * sa + dy * ca;
+        const k = col(u, v);
+        if (k) { g.fillStyle = k; g.fillRect(x, y, 1, 1); on.add(y * N + x); }
+      }
+      g.fillStyle = 'rgba(18,14,24,.88)';
+      for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+        const i = y * N + x; if (on.has(i)) continue;
+        if ((x > 0 && on.has(i - 1)) || (x < N - 1 && on.has(i + 1)) || on.has(i - N) || on.has(i + N)) g.fillRect(x, y, 1, 1);
+      }
+      SHR.push(c);
+    }
+    return SHR;
+  }
+  /* pixelfx(공용 효과 묶음) 불러오기 — 여러 게임이 같은 약속 window.__pfxLoad를 씀 */
+  const pfxReady = () => window.PixelFX ? Promise.resolve() : (window.__pfxLoad = window.__pfxLoad || new Promise((ok, no) => {
+    const s = document.createElement('script'); s.src = 'assets/pixelfx/pixelfx.js';
+    s.onload = ok; s.onerror = () => { window.__pfxLoad = null; no(); }; document.head.appendChild(s);
+  }));
+
+  /* ---------- AI ----------
+     Every bot decision is a situational score plus this bot's own seeded habits (no fixed rules, no Math.random):
+     where to meet the shuttle (safe margin vs high/early contact), who takes it in doubles (one shared team call on W.ai),
+     where to recover (singles centre / doubles front-back or side-by-side), which shot (contact height, own depth,
+     where the opponents stand), when and how to serve, and when to leave a shuttle that is going out. */
+  function rngOf(o, k) {
+    return () => {
+      const a = (o[k] = ((o[k] | 0) + 0x6D2B79F5) | 0);
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  /* per-bot habits for the whole match (same rid + seat → same player) */
+  function habits(rid, s) {
+    const o = { k: (Math.imul(rid | 0, 2654435761) ^ Math.imul(s + 1, 40503)) | 0 }, r = rngOf(o, 'k');
+    r(); r();
+    return { agg: r(), net: r(), deep: r(), early: r(), base: r() - 0.5, srv: r(), jump: r(), tempo: r() };
+  }
+  function predict(b0, T) {
+    const b = Object.assign({}, b0), out = [];
+    for (let t = 0; t < (T || 3); t += 1 / 60) {
+      const e = stepB(b, 1 / 60);
+      out.push({ t: t + 1 / 60, x: b.x, y: b.y });
+      if (e === 'land' || e === 'net') break;
+    }
+    return out;
+  }
+  const lim = (t, x) => (SG(t) < 0 ? clamp(x, -7.1, -0.35) : clamp(x, 0.35, 7.1));
+  /* where to stand to meet trajectory point pt: 0.2–0.85 m behind it, as close as possible to where I am */
+  function standX(pt, px, t) {
+    const f = FW(t), a = pt.x - f * 0.85, b = pt.x - f * 0.2;
+    return lim(t, clamp(px, Math.min(a, b), Math.max(a, b)));
+  }
+  /* best place/time to meet the incoming shuttle: reachable points scored by time margin, contact height, earliness */
+  function meet(p, t, spd, jmp, tr, pref) {
+    const sg = SG(t), maxY = p.y + (jmp ? 3.45 : 2.8);
+    let best = null, late = null;
+    for (const pt of tr) {
+      if (pt.x * sg < 0.02 || pt.y < 0.18 || pt.y > maxY) continue;
+      const sx = standX(pt, p.x, t), d = sx - p.x;
+      const turn = d * p.vx < 0 ? Math.abs(p.vx) / 19 : 0;   // running the wrong way first costs a little
+      const slack = pt.t - (Math.abs(d) / spd + 0.08 + turn);
+      if (slack < 0) { if (!late || slack > late.slack) late = { x: sx, y: pt.y, t: pt.t, slack }; continue; }
+      const h = pt.y >= 2.3 ? 1 : pt.y >= 1.5 ? 0.6 : pt.y >= 0.7 ? 0.25 : 0;
+      const sc = Math.min(slack, 0.45) * 2 + h * pref.high - pt.t * pref.early - (pt.y > p.y + 2.85 ? 0.3 : 0);
+      if (!best || sc > best.sc) best = { x: sx, y: pt.y, t: pt.t, slack, sc };
+      if (pref.first) break;
+    }
+    return best || late;
+  }
+  /* ---- doubles team brain (shared by both bots of a side, lives on W so both read the same call) ---- */
+  const teamAI = (W) => W.ai || (W.ai = { hc: [-1, -1], tk: [-1, -1], at: [-9, -9], fm: [-1, -1], fr: [-1, -1] });
+  function formOf(W, t) { // 1 = attacking (front/back), 0 = defending (side by side), -1 = keep
+    if (W.ph === 'wait') return W.srv % 2 === t ? 1 : 0;
+    if (W.ph !== 'fly' || W.ht < 0) return -1;
+    const down = [SI.smash, SI.drop, SI.drive, SI.net, SI.ss].indexOf(W.ht) >= 0;
+    return W.lt === t ? (down ? 1 : 0) : (down ? 0 : 1);
+  }
+  function syncForm(W, A, t) {
+    const f = formOf(W, t);
+    if (f < 0 || (f === A.fm[t] && A.fr[t] >= 0)) return;
+    A.fm[t] = f;
+    const a = W.pl[t], b = W.pl[t + 2], da = Math.abs(a.x), db = Math.abs(b.x);
+    // the one nearer the net goes front; on a tie the player who did not just hit
+    A.fr[t] = da < db - 0.05 ? t : db < da - 0.05 ? t + 2 : (W.hs === t ? t + 2 : t);
+  }
+  function taker(W, A, t, tr) {
+    if (W.sv) return W.rcv;
+    if (A.hc[t] === W.hc && W.t - A.at[t] < 0.2) return A.tk[t];
+    const land = tr.length ? Math.abs(tr[tr.length - 1].x) : 0, deep = land > 3.3;
+    let best = -1, bs = -1e9;
+    for (const m of [t, t + 2]) {
+      const p = W.pl[m], mt = meet(p, t, p.spd || 5, true, tr, { high: 0.2, early: 0.3 });
+      let sc = !mt ? -9 : mt.slack >= 0 ? 1 + Math.min(mt.slack, 0.6) : mt.slack * 2;
+      if (A.fm[t] === 1) sc += (A.fr[t] === m) !== deep ? 0.35 : -0.1; // front takes short, back takes deep
+      if (A.hc[t] === W.hc && A.tk[t] === m) sc += 0.2;                   // stick with the call
+      if (p.hm && mt) { // a human partner gets first say while they are going for it (or already there)
+        const d = mt.x - p.x;
+        sc += Math.abs(d) < 0.45 || d * p.vx > 0.3 ? 0.3 : -0.35;
+      }
+      if (sc > bs) { bs = sc; best = m; }
+    }
+    A.hc[t] = W.hc; A.at[t] = W.t; A.tk[t] = best;
+    return best;
+  }
+  /* recovery (base) position */
+  function baseX(W, A, s, H) {
+    const t = s % 2, sg = SG(t);
+    if (W.np !== 4) {
+      let d = 3.3 + H.base * 0.5;
+      if (W.lt === t && W.hs === s) d += W.ht === SI.net || W.ht === SI.drop ? -0.45 : W.ht === SI.smash ? -0.25 : W.ht === SI.clear || W.ht === SI.lift || W.ht === SI.hs ? 0.15 : 0;
+      return sg * d;
+    }
+    if (A.fm[t] === 1) return sg * (A.fr[t] === s ? 2.25 + H.base * 0.3 : 4.35 + H.base * 0.3);
+    return sg * (3.5 + (s < 2 ? -0.3 : 0.3) + H.base * 0.2);   // side by side (staggered a little so both stay visible)
+  }
+  /* pick the shot for a contact at b (dir: +1 toward the net, -1 away, 0 none → see shotType) */
+  function pickShot(W, s, D, H, b, p, r, mem) {
+    const rep = mem.nsm || 0;   // smashes already tried this rally: a smash that keeps coming back makes the bot mix it up
+    const t = s % 2, ax = Math.abs(b.x), R = D.read;
+    let od = 0, on = 9, n = 0;
+    for (let i = 0; i < W.np; i++) if (i % 2 !== t) { const d = Math.abs(W.pl[i].x); od += d; on = Math.min(on, d); n++; }
+    od /= n || 1;   // opponents' mean depth; on = the nearest one to the net
+    let c;
+    if (b.y >= 2.3) c = [
+      [1, D.smash + H.agg * 0.45 + (ax < 4.6 ? 0.35 : ax < 5.8 ? 0 : -0.9) + (p.y > 0.25 ? 0.35 : 0) + R * (od > 4.2 || od < 2.6 ? 0.25 : 0) - rep * 0.3],
+      [-1, D.drop + 0.15 + H.net * 0.35 + R * (od > 4 ? 0.45 : -0.3) + rep * 0.12],
+      [0, 0.35 + H.deep * 0.35 + R * (od < 3 ? 0.45 : 0) + (ax > 5.2 ? 0.3 : 0)]];
+    else if (b.y >= 1.5) c = [
+      [1, 0.3 + H.agg * 0.3 + (W.np === 4 ? 0.25 : 0) + (ax < 4 ? 0.15 : -0.1)],
+      [-1, D.drop * 0.8 + H.net * 0.25 + R * (od > 4 ? 0.4 : -0.3)],
+      [0, 0.35 + H.deep * 0.3 + (ax > 4.5 ? 0.3 : 0) + R * (od < 3 ? 0.35 : 0)]];
+    else c = [
+      [1, D.net + H.net * 0.4 + (ax < 2.4 ? 0.45 : ax < 3.2 ? 0 : -1.2) + (b.y > 0.8 ? 0.15 : -0.15) + R * (od > 3.6 ? 0.35 : on < 2.2 ? -0.35 : 0)],
+      [0, 0.5 + H.deep * 0.3 + R * (on < 2.4 ? 0.35 : 0)]];
+    let best = 0, bs = -1e9;
+    for (const [d, v] of c) { const sc = v + (r() - 0.5) * D.noise; if (sc > bs) { bs = sc; best = d; } }
+    // placement: aim the length away from where the opponents stand (better bots read it better)
+    const sp = SPEC[shotType(b.y, best)].d;
+    let aim = 0.5, as = -1e9;
+    for (const a of [0.1, 0.5, 0.9]) {
+      const d = sp[0] + (sp[1] - sp[0]) * a;
+      let gap = 9; for (let i = 0; i < W.np; i++) if (i % 2 !== t) gap = Math.min(gap, Math.abs(d - Math.abs(W.pl[i].x)));
+      const sc = gap * R + (r() - 0.5) * D.noise * 1.2;
+      if (sc > as) { as = sc; aim = a; }
+    }
+    p.aim = aim;
+    mem.nsm = shotType(b.y, best) === SI.smash ? rep + 1 : rep * 0.5;
+    return best;
+  }
+  function aiThink(W, s, mem, D, dt, hooks) {
+    const p = W.pl[s], t = s % 2, sg = SG(t), f = FW(t), dbl = W.np === 4;
+    p.spd = D.spd;
+    if (!mem.H) { mem.H = habits(W.rid, s); mem.rs = (W.rs ^ Math.imul(s + 1, 0x9E3779B1)) | 0; }
+    const H = mem.H, r = rngOf(mem, 'rs'), A = teamAI(W);
+    const go = (x) => { const d = lim(t, x) - p.x; p.mv = Math.abs(d) < 0.06 ? 0 : clamp(d * 2.5, -1, 1); };
+    if (dbl) { syncForm(W, A, 0); syncForm(W, A, 1); }
+    mem.rt = (mem.rt || 0) - dt;
+    if (W.ph === 'wait') {
+      mem.plan = null; mem.swung = -1; mem.hc = -1;
+      if (W.srv === s) {
+        go(sg * 2.5);
+        if (mem.serveT == null) mem.serveT = 0.45 + H.tempo * 0.6 + r() * 0.5;
+        mem.serveT -= dt;
+        if (mem.serveT <= 0 && Math.abs(p.vx) < 0.6) {
+          mem.serveT = null;
+          const rd = Math.abs(W.pl[W.rcv].x);   // receiver crowding the line → flick it high; sitting back → short
+          const sh = (dbl ? 0.75 : 0.25) + D.short * 0.4 + H.srv * 0.35 + D.read * (rd > 3.1 ? 0.3 : rd < 2.6 ? -0.3 : 0) + (r() - 0.5) * 0.6;
+          const hi = (dbl ? 0.35 : 0.75) + (1 - H.srv) * 0.3 + (r() - 0.5) * 0.6;
+          serve(W, s, sh > hi ? 1 : 0, hooks);
+        }
+      } else if (W.rcv === s) go(sg * ((dbl ? 2.5 : 2.95) + H.base * 0.3));
+      else go(sg * (4.3 + H.base * 0.2));
+      return;
+    }
+    mem.serveT = null;
+    if (W.ph !== 'fly' || W.lt === t || (W.sv && s !== W.rcv)) { mem.plan = null; go(baseX(W, A, s, H)); return; }
+    // the shuttle is coming to our side
+    if (mem.hc !== W.hc) {
+      mem.hc = W.hc; mem.swung = -1; mem.rt = 0; mem.inAt = null; mem.leave = false;
+      mem.wait = D.react * (0.75 + 0.5 * r());
+      mem.err = (r() - 0.5) * 2 * D.pos;
+      mem.jmp = D.jump && r() < 0.3 + H.jump * 0.4 + D.smash * 0.4;
+      // hard shots are hard: a fast smash/drive can beat the bot (its swing comes early or late)
+      const hard = D.miss + (W.ht === SI.smash ? D.sm * (W.hq > 0.8 ? 1.2 : 0.8) : W.ht === SI.drive ? D.sm * 0.35 : 0);
+      const tn = (r() - 0.5) * 2 * D.tn;
+      mem.lead = r() < hard ? (r() < 0.5 ? D.lead + 0.3 + r() * 0.1 : -(0.1 + r() * 0.12)) : D.lead + tn;
+    }
+    if (mem.wait > 0) { // reaction time: keep doing what I was doing — but a shuttle right at my feet still gets a reflex swipe
+      mem.wait -= dt;
+      if (mem.swung !== W.hc && W.b.vy < 0 && W.b.y < 0.6 && W.b.x * sg > 0 && Math.abs(W.b.x - p.x) < 1.6 && (!dbl || Math.abs(W.b.x - p.x) <= Math.abs(W.b.x - W.pl[(s + 2) % 4].x))) {
+        mem.swung = W.hc; startSwing(W, s, 0, hooks);
+      }
+      return;
+    }
+    if (mem.rt <= 0) {
+      mem.rt = 0.05 + D.react * 0.5;
+      const tr = predict(W.b, 3.5), last = tr.length ? tr[tr.length - 1] : null;
+      mem.tk = dbl ? taker(W, A, t, tr) : s;
+      mem.land = last ? last.x : sg * 3.3;
+      if (mem.tk === s) {
+        mem.pt0 = W.t;
+        mem.plan = meet(p, t, D.spd, mem.jmp, tr, { high: D.read * 0.4 + H.agg * 0.3, early: 0.15 + H.early * 0.25, first: !!D.first });
+        // stretched to reach it (little time to spare) → the return is more likely to go wrong
+        if (mem.plan && mem.str !== W.hc) {
+          mem.str = W.hc;
+          const k = (0.25 - Math.max(mem.plan.slack, -0.25)) * (1.1 - D.read * 0.4);
+          if (k > 0 && mem.lead > 0 && mem.lead < 0.3 && r() < k) mem.lead = r() < 0.5 ? D.lead + 0.3 : -(0.1 + r() * 0.1);
+        }
+        // a shuttle going long/wide of the lines: good players let it drop (judgement grows with level)
+        if (last && last.x * sg > 0 && mem.swung !== W.hc) {
+          const ax = Math.abs(last.x), out = ax > HL + 0.12 || (W.sv && (ax < SSL - 0.1 || ax > (W.dbl ? DLS : HL) + 0.12));
+          if (out && !mem.leave && r() < D.read * 0.65) mem.leave = true;
+        }
+      } else mem.plan = null;
+    }
+    if (mem.tk !== s) { // partner takes it: cover the other part of the court, out of their way
+      const mate = W.pl[(s + 2) % 4];
+      let x = A.fm[t] === 1 ? (Math.abs(mem.land) > 3.3 ? sg * 2.3 : sg * 4.4) : baseX(W, A, s, H);
+      if (Math.abs(x - mate.x) < 1.0) x = mate.x + (Math.abs(x) > Math.abs(mate.x) ? sg : -sg) * 1.0;
+      go(x); return;
+    }
+    if (!mem.plan) { go(baseX(W, A, s, H)); return; }
+    if (mem.leave) { go(sg * (Math.abs(mem.plan.x) < 3.5 ? 3.0 : 4.6)); return; }   // step aside and watch it go out
+    // position error shrinks as the shuttle gets close (late adjustment), but never fully for weaker bots
+    const left = mem.plan.t - (W.t - mem.pt0);
+    // with time to spare: wait a step behind the spot and move in to the shot (no frozen waiting)
+    const back = clamp((left - 0.45) * 0.7, 0, 0.4) * (0.6 + H.tempo * 0.4);
+    go(mem.plan.x - f * back + mem.err * clamp(left / 0.6, D.first ? 0.45 : 0.15, 1));
+    // jump for a high overhead (smash from the air) when this bot likes to: take off ~0.3–0.45 s before contact
+    if (mem.jmp && mem.plan.y > 2.6 && p.y === 0 && p.vy <= 0 && mem.swung !== W.hc) {
+      const tr2 = predict(W.b, 0.5);
+      for (const pt of tr2) if (inReach({ x: p.x, y: 0.75 }, t, pt) && pt.t > 0.3 && pt.t < 0.46) { jump(p); break; }
+    }
+    // swing timing: look ahead for the first moment the shuttle enters the reach box
+    if (mem.swung === W.hc) return;
+    const b = Object.assign({}, W.b), pp = { x: p.x, y: p.y };
+    let te = -1;
+    for (let k = 0; k <= 18; k++) {
+      if (inReach(pp, t, b)) { te = k / 60; break; }
+      if (stepB(b, 1 / 60)) break;
+    }
+    const lateIn = mem.inAt != null && mem.lead < 0 && W.t - mem.inAt >= -mem.lead;
+    // out of reach and about to hit the floor: still lunge for it (a visible try, not a statue)
+    const lunge = W.b.vy < 0 && W.b.y < (te < 0 ? 0.7 : 0.4) && W.b.x * sg > 0 && Math.abs(W.b.x - p.x) < 2.4;
+    if (!lateIn && !lunge) {
+      if (te < 0) return;
+      if (mem.lead < 0) { // late swing: it starts a beat after the shuttle arrives
+        if (te > 0) return;
+        if (mem.inAt == null) mem.inAt = W.t;
+        return;
+      } else if (te > mem.lead) return;
+    }
+    mem.swung = W.hc;
+    startSwing(W, s, pickShot(W, s, D, H, b, p, r, mem), hooks);
+  }
+
+  /* ---------- view ---------- */
+  function mount(root, api) {
+    const cv = U.canvas(root), ctx = cv.ctx;
+    const SPD = () => (L.debug && L.debug.speed) || 1;
+    let st = null, key = null, W = null, phase = 'count', cd = 0, banner = null, lay = null, flip = false;
+    let mem = [{}, {}, {}, {}], fx = [], trail = [], shake = 0, flash = 0, pubT = 0, q = 0;
+    let pendingPt = null, rallyPop = 0, lastRl = 0, hintT = 9, snap = null, lastQ = -1, seenHc = -1;
+    const remS = {}; let swN = 0, swD = 0, lastSw = -1;
+    const P = (s) => api.players[s] || { name: '봇', color: ['#e9785f', '#5fa8e9', '#e9c25f', '#7fd18b'][s] || '#aaa', ai: true, lv: 2, bot: true };
+    const D = (s) => DIFF[P(s).lv] || DIFF[2];
+    let gone = false;
+    const name = (s) => (st && st.n && st.n[s]) || P(s).name || (s + 1) + '번';
+    const local = (s) => { const p = api.players[s]; return !!p && !p.ai && !!p.local; };
+    const host = () => !api.online || api.isHost;
+    const simHere = (s) => { const p = api.players[s]; if (!p) return host(); if (!api.online) return true; if (api.isHost) return !!p.ai || !!p.local; return !p.ai && !!p.local; };
+    const aiCtl = (s) => simHere(s) && (P(s).ai || !!(L.debug && L.debug.autoplay));
+    const np = () => (st ? st.np : 2);
+    const me = () => { for (let s = 0; s < np(); s++) if (local(s)) return s; return -1; };
+    const meH = () => { const m = me(); return m >= 0 && !aiCtl(m) ? m : -1; };
+    const myTeam = () => { const m = me(); return m >= 0 ? m % 2 : 0; };
+
+    /* ----- DOM controls ----- */
+    const held = { l: 0, r: 0 };
+    const pad = L.h('div', { style: { position: 'absolute', left: '0', right: '0', bottom: '0', height: '0', pointerEvents: 'none' } });
+    function mkBtn(label, cls, onDown, onUp) {
+      const b = L.h('button', { class: 'bm-btn ' + cls, style: { pointerEvents: 'auto' } });
+      b.innerHTML = label;
+      const dn = (e) => { e.preventDefault(); try { b.setPointerCapture(e.pointerId); } catch (er) {} b.classList.add('on'); onDown(); };
+      const upf = (e) => { b.classList.remove('on'); if (onUp) onUp(); };
+      b.addEventListener('pointerdown', dn); b.addEventListener('pointerup', upf); b.addEventListener('pointercancel', upf); b.addEventListener('lostpointercapture', upf);
+      b.addEventListener('contextmenu', (e) => e.preventDefault());
+      pad.appendChild(b); return b;
+    }
+    const css = L.h('style', { text: '.bm-btn{position:absolute;border-radius:18px;border:2px solid rgba(242,233,216,.25);background:rgba(46,38,64,.82);color:var(--ink);font:700 15px var(--f-body),sans-serif;touch-action:none;user-select:none;-webkit-user-select:none;display:flex;flex-direction:column;align-items:center;justify-content:center;line-height:1.1;box-shadow:0 4px 0 rgba(0,0,0,.35)}.bm-btn.on{transform:translateY(3px);box-shadow:0 1px 0 rgba(0,0,0,.35);background:rgba(227,174,69,.35)}.bm-btn .ar{font-size:26px}.bm-sw{background:rgba(238,106,85,.85);border-color:rgba(255,220,200,.5);font-size:18px}.bm-sw small{font:600 12px var(--f-body),sans-serif;opacity:.9;margin-top:3px}.bm-sw.go{box-shadow:0 0 0 4px rgba(255,230,140,.75),0 4px 0 rgba(0,0,0,.35)}' });
+    root.appendChild(css);
+    const bL = mkBtn('<span class="ar">◀</span>', 'bm-l', () => { held.l = 1; }, () => { held.l = 0; });
+    const bR = mkBtn('<span class="ar">▶</span>', 'bm-r', () => { held.r = 1; }, () => { held.r = 0; });
+    const bJ = mkBtn('점프', 'bm-j', () => doJump());
+    const bS = mkBtn('스윙<small></small>', 'bm-sw', () => doSwing());
+    const swLab = bS.querySelector('small');
+    [[bL, 'left'], [bR, 'right'], [bJ, 'jump'], [bS, 'swing']].forEach(([b, a]) => b.setAttribute('data-action', a));
+    root.appendChild(pad);
+    function placeButtons() {
+      const w = cv.w, ph = lay.panel, y0 = 10, bh = Math.min(84, ph - 22);
+      const bw = Math.min(84, (w - 48) / 4.3);
+      const set = (b, x, ww) => Object.assign(b.style, { left: x + 'px', top: y0 + 'px', width: ww + 'px', height: bh + 'px' });
+      pad.style.height = ph + 'px';
+      set(bL, 12, bw); set(bR, 20 + bw, bw);
+      set(bS, w - 12 - bw * 1.25, bw * 1.25); set(bJ, w - 20 - bw * 2.25, bw);
+      pad.style.display = meH() >= 0 ? '' : 'none';
+    }
+    // world direction from screen keys/buttons
+    function inDir() {
+      let ax = (held.r - held.l);
+      if (api.input) { const a = api.input.axis('left', 'right'); if (a) ax = a; }
+      ax = Math.abs(ax) < 0.3 ? 0 : ax;
+      return flip ? -ax : ax;
+    }
+    function doJump() {
+      const s = meH(); if (s < 0 || !W || phase === 'done') return;
+      if (jump(W.pl[s])) { snd('swing', 0.3, 0.8); api.buzz(8); }
+    }
+    function doSwing() {
+      const s = meH(); if (s < 0 || !W || phase !== 'play') return;
+      // 랠리가 끝난 뒤(다음 판 상태 전) · 남의 서브를 기다릴 때는 스윙하지 않음(손님은 보내지도 않음 — 옛 스윙이 새 판 서브로 쓰이던 버그)
+      if (W.ph === 'dead' || (W.ph === 'wait' && W.srv !== s)) return;
+      const dir = Math.sign(inDir()) * FW(s % 2);
+      hintT = Math.min(hintT, 2);
+      if (host()) { if (!startSwing(W, s, dir, hooks)) { bufT = 0.14; bufD = dir; } }
+      else {
+        const p = W.pl[s]; if (!(p.sw >= 0 && p.sw < SW_END - 0.06)) { p.sw = 0; p.sd = dir; } swN = (swN + 1) % 1000; swD = dir; pubT = 0;
+        // 손님 서브: 방장 확인을 기다리지 않고 바로 타격음(확인 때 hitFx가 소리를 빼고 그림만)
+        if (W.ph === 'wait' && W.srv === s && predHc !== W.hc) { predHc = W.hc; hitSnd(dir > 0 ? SI.ss : SI.hs, 1, 1); }
+      }
+      api.buzz(10); if (!(W.ph === 'wait')) snd('swing');
+    }
+    const offIn = api.input ? api.input.on((type, id) => {
+      if (type !== 'down') return;
+      if (id === 'swing') doSwing(); else if (id === 'jump') doJump();
+    }) : null;
+
+    /* ----- layout ----- */
+    /* 도트 그림(2026-12-15): 판(배경 · 선수 · 셔틀 · 먼지)은 저해상도 캔버스 PXS.c(도트 1칸 = 기기 픽셀 D개)에 그리고 최근접으로 키워 붙임.
+       글자 · 점수판 · 버튼은 원래 해상도. 도트 크기 D는 선수 그림(키 FIG 도트 = 1.8 m)이 코트 축척과 맞도록 고르고, 맞추려고 코트를 최대 20% 줄임 */
+    /* 세로 폰(2026-12-15): 코트 전체(15.6 m)를 너비에 맞추면 선수가 작고 위 2/3가 빈 벽 → 세로 화면(높이 > 너비)만
+       약 8 m가 보이게 키우고(선수 약 2배) 카메라가 가로로 따라감(camUpd). 위에는 코트 전체를 보는 띠(drawOverview), 셔틀이 화면 밖이면
+       가장자리 표시(drawEdge). 배경은 코트 전체 너비로 한 번 그려 두고 카메라만큼 밀어 붙임(PXS.bw · PXS.bcx · PXS.bx). 가로 · PC는 그대로 */
+    const PXS = { D: 1, k: 1, lw: 1, lh: 1, ls: 30, c: null, g: null, bg: null, bw: 1, bcx: 0, bx: 0, E: 0 };
+    const XL = 7.8, OVH = 46, OVY = 90;   // 보이는 세계 끝(±m) · 전체 띠 높이 · 띠 위치(px)
+    const cam = { x: null };
+    function layout() {
+      const w = cv.w, h = cv.h, dpr = cv.dpr || 1;
+      const panel = Math.max(96, Math.min(120, h * 0.16));
+      // 세로 폰만: 게임 칸이 세로여도 창(화면)이 가로면 PC 모습 그대로(PC는 가운데 세로 칸에 게임이 들어감)
+      const port = h > w && (typeof window === 'undefined' || window.innerHeight > window.innerWidth) && !window.LOUNGE_DESKTOP;
+      const top = port ? OVY + OVH + 8 : 74, bottom = h - panel - 30;
+      let s = port ? Math.min((w - 12) / 8.0, (bottom - top) / 8.4) : Math.min((w - 12) / 15.6, (bottom - top) / 7.6);
+      // 도트가 큰 화면(기기 픽셀 2.5개 이상)은 정수배 + 코트 맞춤, 작은 화면(폰)은 소수 배율 그대로(최근접 — 기기 픽셀이 촘촘해 고르지 않은 칸이 안 보임)
+      const fitS = (d) => d * FIG / (PH * dpr), Dx = s * dpr * PH / FIG;
+      let D = Dx;
+      if (Dx >= 2.5) {
+        D = Math.round(Dx);
+        if (fitS(D) <= s + 1e-6 && fitS(D) >= s * 0.8) s = fitS(D);
+        else if (fitS(D - 1) >= s * 0.8) { D--; s = fitS(D); }
+      } else D = Math.max(0.75, Dx);
+      lay = { s, cx: w / 2, cx0: w / 2, fy: bottom, top, panel, w, h, port, hw: w / (2 * s) };
+      flip = myTeam() === 1;
+      PXS.D = D; PXS.k = dpr / D; PXS.ls = s * PXS.k;
+      PXS.lw = Math.ceil(w * dpr / D); PXS.lh = Math.ceil(h * dpr / D);
+      if (port) {   // 배경은 세계 ±XL 전체: 왼쪽 여분 E(도트) — 화면 가운데(w/2)가 배경의 (w/2)·k + E 칸
+        const c0 = (w / 2) * PXS.k;
+        PXS.E = Math.max(0, Math.ceil(XL * PXS.ls - c0) + 2);
+        PXS.bw = Math.max(PXS.lw, Math.ceil(c0 + PXS.E + XL * PXS.ls) + 2);
+        PXS.bcx = w / 2 + PXS.E / PXS.k;
+      } else { PXS.E = 0; PXS.bw = PXS.lw; PXS.bcx = lay.cx; PXS.bx = 0; }
+      cam.x = null;
+      if (!PXS.c) { PXS.c = document.createElement('canvas'); PXS.g = PXS.c.getContext('2d'); }
+      PXS.c.width = PXS.lw; PXS.c.height = PXS.lh; PXS.g.imageSmoothingEnabled = false;
+      buildBg(); placeButtons();
+      if (pfx) pfx.setPx(D / dpr);
+    }
+    const toS = (x, y) => ({ x: lay.cx + (flip ? -x : x) * lay.s, y: lay.fy - y * lay.s });
+    /* 세계 좌표 → 저해상도 도트 좌표(정수) */
+    const toL = (x, y) => ({ x: Math.round((lay.cx + (flip ? -x : x) * lay.s) * PXS.k), y: Math.round((lay.fy - y * lay.s) * PXS.k) });
+    /* 도트 배경: 체육관 벽 · 천장 조명 · 관중석(앉은 관중) · 광고 없는 펜스 · 나무 바닥 + 코트 매트 · 네트. 무작위는 고정 씨앗(같은 화면은 늘 같은 모습) */
+    function buildBg() {
+      const c = document.createElement('canvas'), W0 = PXS.bw, H0 = PXS.lh, k = PXS.k, S = PXS.ls;
+      c.width = W0; c.height = H0;
+      const g = c.getContext('2d');
+      const fy = Math.round(lay.fy * k), top = Math.round(lay.top * k);
+      const R = rngOf({ k: 1234567 }, 'k');
+      const rect = (x, y, w, h, col) => { g.fillStyle = col; g.fillRect(x, y, w, h); };
+      const BAY = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+      /* 벽: 세 단계 색을 4×4 디더로 섞은 띠 */
+      const wallC = ['#110e18', '#18131f', '#1f1928', '#261f31', '#2c2438'];
+      for (let y = 0; y < fy; y++) {
+        const f = Math.min(1, y / Math.max(1, fy)) * (wallC.length - 1.001), i0 = Math.floor(f), fr = f - i0;
+        for (let x = 0; x < W0; x += 4) for (let dx = 0; dx < 4 && x + dx < W0; dx++) {
+          rect(x + dx, y, 1, 1, fr * 16 > BAY[(y & 3) * 4 + dx] ? wallC[i0 + 1] : wallC[i0]);
+        }
+      }
+      /* 벽 기둥 · 위쪽 보(어두운 세로 띠 — 빈 벽이 밋밋하지 않게) */
+      const pw = Math.max(3, Math.round(S * 0.35));
+      for (let i = 0; i <= 5; i++) {
+        const px0 = Math.round(W0 * i / 5) - (pw >> 1);
+        rect(px0, top, pw, fy - top, 'rgba(8,6,12,.35)'); rect(px0 + pw, top, 1, fy - top, 'rgba(255,240,220,.035)');
+      }
+      rect(0, top, W0, 2, '#0c0a11'); rect(0, top + 2, W0, 1, 'rgba(255,240,220,.05)');
+      /* 천장 조명: 등기구 줄 + 아래로 퍼지는 빛(디더 원뿔) */
+      const ly = Math.max(2, top - Math.round(6 * k));
+      for (let i = 0; i < 4; i++) {
+        const lx = Math.round(W0 * (0.14 + i * 0.24)), lwid = Math.max(6, Math.round(S * 0.7));
+        for (let y = ly + 2; y < Math.min(fy - S * 1.4, ly + S * 5); y++) {
+          const d = (y - ly) / (S * 5), half = Math.round(lwid * 0.5 + (y - ly) * 0.55), a = 1 - d;
+          for (let x = lx - half; x <= lx + half; x++) {
+            if (x < 0 || x >= W0) continue;
+            const e = 1 - Math.abs(x - lx) / (half + 1), v = a * e * 16 * 0.55;
+            if (v > BAY[(y & 3) * 4 + (x & 3)]) rect(x, y, 1, 1, 'rgba(255,236,200,0.07)');
+          }
+        }
+        rect(lx - (lwid >> 1) - 1, ly - 1, lwid + 2, 3, '#0b090f');
+        rect(lx - (lwid >> 1), ly, lwid, 1, '#f4ead2'); rect(lx - (lwid >> 1), ly + 1, lwid, 1, '#b9ac90');
+      }
+      /* 관중석: 계단 줄마다 의자 등받이 + 앉은 사람(머리 · 어깨), 앞쪽 줄일수록 조금 크게 */
+      const sy1 = fy - Math.round(S * 1.3), sy0 = Math.max(top + Math.round(28 * k), sy1 - Math.round(S * 3.2));   // 관중석은 펜스 위 몇 줄만(위쪽은 어두운 벽 — 셔틀이 잘 보이게)
+      const skins = ['#e7b48c', '#c98b62', '#8d5a3c', '#f1c9a4', '#a86f4a'];
+      const shirts = ['#4a5568', '#6b4f5a', '#3e5a52', '#7a6a4f', '#56486e', '#8a8478', '#2f3a4e', '#704840', '#3b4d63', '#a08868'];
+      const hairs = ['#1d1517', '#3a2a20', '#5a4030', '#2a2226', '#8a7a68'];
+      if (sy1 - sy0 > 12) {
+        const rowH = Math.max(6, Math.round(S * 0.42));
+        let r = 0;
+        for (let y = sy1; y - rowH > sy0; y -= rowH, r++) {
+          rect(0, y - rowH, W0, rowH, r % 2 ? '#1c1724' : '#19141f');
+          rect(0, y - 2, W0, 1, '#2a2233'); rect(0, y - 1, W0, 1, '#120e17');
+          const step = Math.max(4, Math.round(rowH * 0.75)), hw = Math.max(1, Math.round(rowH * 0.22));
+          for (let x = (r % 2) * (step >> 1) + 1; x < W0 - 2; x += step) {
+            if (R() < 0.38) { rect(x, y - Math.round(rowH * 0.55), step - 1, 2, '#241d2e'); continue; }   // 빈 의자
+            const sh = shirts[(R() * shirts.length) | 0], sk = skins[(R() * skins.length) | 0], hr = hairs[(R() * hairs.length) | 0];
+            const bw = hw * 2 + 1, bx = x + ((step - bw) >> 1), by = y - Math.round(rowH * 0.5);
+            rect(bx, by, bw, Math.round(rowH * 0.5) - 2, sh);                         // 어깨 · 몸
+            rect(bx, by, 1, Math.round(rowH * 0.5) - 2, 'rgba(0,0,0,.25)');
+            const hx = bx + ((bw - (hw + 1)) >> 1), hy = by - hw - 1;
+            rect(hx, hy, hw + 1, hw + 1, sk);                                            // 머리
+            rect(hx, hy, hw + 1, 1, hr);
+          }
+        }
+        /* 어두운 조명(관중석은 코트보다 어둡게) */
+        g.fillStyle = 'rgba(10,8,14,.5)'; g.fillRect(0, sy0 - rowH, W0, sy1 - sy0 + rowH);
+        for (let y = sy0 - rowH - 3, i = 0; i < 3; i++, y++) rect(0, y, W0, 1, ['#0e0b13', '#16121d', '#1c1724'][i]);   // 관중석 위 난간
+        rect(0, sy1, W0, 1, '#6d5a3a');
+      }
+      /* 펜스(무늬 없는 판) */
+      const fh = Math.round(S * 0.6), fTop = fy - Math.round(S * 1.1);
+      rect(0, fTop, W0, fh, '#1b3a30'); rect(0, fTop, W0, 1, '#2f5a4a'); rect(0, fTop + fh - 1, W0, 1, '#0e211b');
+      for (let x = 0; x < W0; x += Math.max(8, Math.round(S * 1.6))) rect(x, fTop + 1, 1, fh - 2, '#14302a');
+      /* 바닥: 나무 마루(널판 줄) + 원근 띠 코트 매트 + 흰 선 */
+      const fb = Math.round(S * 0.55), ff = Math.round(S * 0.75);
+      rect(0, fTop + fh, W0, fy - fb - (fTop + fh), '#2a2030');
+      for (let y = fy - fb; y < H0; y++) {
+        const band = ((y - (fy - fb)) / 3) | 0;
+        rect(0, y, W0, 1, band % 2 ? '#5e412d' : '#664732');
+        if (y % 3 === 0) rect(0, y, W0, 1, '#4f3726');
+      }
+      for (let i = 0; i < W0 / 6; i++) { const x = (R() * W0) | 0, y = fy - fb + ((R() * (ff + fb + 40)) | 0); rect(x, y, 3, 1, 'rgba(0,0,0,.12)'); }
+      const A = (x, kk) => Math.round((PXS.bcx + (flip ? -x : x) * lay.s * (1 + kk * 0.06)) * k);
+      const yT = fy - fb, yB = fy + ff;
+      for (let y = yT; y <= yB; y++) {
+        const kk = -1 + 2 * (y - yT) / Math.max(1, yB - yT), x0 = A(-HL - 0.4, kk), x1 = A(HL + 0.4, kk);
+        const l = Math.min(x0, x1), rr2 = Math.max(x0, x1);
+        rect(l, y, rr2 - l + 1, 1, y < yT + 2 ? '#2a6a50' : (y - yT) % 4 === 0 ? '#225c45' : '#245f48');
+      }
+      const lineC = '#e9e3d4';
+      const vline = (x) => { for (let y = yT; y <= yB; y++) { const kk = -1 + 2 * (y - yT) / Math.max(1, yB - yT); rect(A(x, kk), y, 1, 1, lineC); } };
+      [-HL, HL, -SSL, SSL, -DLS, DLS].forEach(vline);
+      const hline = (y, kk, a, b) => { const x0 = A(a, kk), x1 = A(b, kk); rect(Math.min(x0, x1), y, Math.abs(x1 - x0) + 1, 1, lineC); };
+      hline(yT, -1, -HL, HL); hline(yB, 1, -HL, HL);
+      const ym = Math.round((yT + yB) / 2);
+      g.globalAlpha = 0.6; hline(ym, 0, -HL, -SSL); hline(ym, 0, SSL, HL); g.globalAlpha = 1;
+      /* 네트: 기둥 · 그물(체크 무늬) · 흰 테이프 */
+      const nx = Math.round(PXS.bcx * k), nt = fy - Math.round(NETH * S), nb = fy - Math.round(0.78 * S), hw2 = Math.max(2, Math.round(S * 0.12));
+      rect(nx - 1, nt - 2, 2, fy - nt + 2, '#cfc6b4'); rect(nx + 1, nt - 2, 1, fy - nt + 2, '#8e8676');
+      for (let y = nt; y < nb; y++) for (let x = nx - hw2; x <= nx + hw2; x++) rect(x, y, 1, 1, (x + y) % 2 ? 'rgba(14,14,20,.75)' : 'rgba(200,200,205,.35)');
+      rect(nx - hw2 - 1, nt - 2, hw2 * 2 + 3, 2, '#f4f0e6'); rect(nx - hw2 - 1, nt, hw2 * 2 + 3, 1, '#9d978a');
+      rect(nx - 2, nt - Math.max(4, Math.round(S * 0.25)), 4, Math.max(4, Math.round(S * 0.25)) - 2, '#c99a3e');
+      rect(nx - 2, fy - 1, 5, 2, '#3a3440');
+      PXS.bg = c;
+    }
+
+    /* ----- feedback ----- */
+    /* 타격 연출(보기만): 잔상 · 짧은 슬로 · 흔들림 · 소리 · 도트 효과. 판정 · 물리는 그대로 */
+    let smashT = 0, slowT = 0, stopT = 0, bufT = 0, bufD = 0, rkF = [0, 0, 0, 0], predHc = -2, evSeen = null;
+    const ev = { n: 0, l: 0, ok: 0, x: 0 };   // 방장 사건 번호(네트 · 착지) — hostSend의 v로 손님에게
+    /* 소리 하나: 파일 소리(sndPlay)가 준비 안 됐으면 core 합성음으로 */
+    const FALL = { hit_clear: 'chip', hit_drive: 'chip', hit_drop: 'pop', hit_net: 'pop', hit_smash: 'hit', serve_short: 'pop', serve_high: 'chip', swing: 'whoosh', net: 'thud', land: 'bounce', jump_land: 'thud', crowd_clap: 'chip' };
+    const sndN = {};   // 시험용 셈(_dbg): 소리 키별로 낸 횟수 · 'fx:<효과>'
+    function snd(k, gain, rate) { sndN[k] = (sndN[k] || 0) + 1; if (!sndPlay(k, gain, rate) && FALL[k]) api.sfx(FALL[k], { vol: gain == null ? 1 : Math.min(1, gain) }); }
+    const HIT_SND = ['hit_clear', 'hit_clear', 'hit_drop', 'hit_smash', 'hit_drive', 'hit_net', 'serve_high', 'serve_short'];
+    function hitSnd(ti, qq, pw) {
+      const k = HIT_SND[ti] || 'hit_clear';
+      // 같은 소리를 나눠 쓰는 기술은 높낮이로 구분(리프트는 조금 낮게), 빗맞으면 작고 둔하게
+      const rate = (ti === SI.lift ? 0.93 : ti === SI.hs ? 1.04 : 1) * (qq < 0.5 ? 0.94 : 1);
+      snd(k, (qq < 0.5 ? 0.7 : 1) * (pw || 1), rate);
+    }
+    function hitFx(s, ti, qq, quiet) {
+      const b = W.b, smash = ti === SI.smash;
+      const sp0 = Math.hypot(b.vx, b.vy), fast = smash && sp0 > 20;
+      if (!quiet) {
+        hitSnd(ti, qq, smash ? Math.min(1, 0.75 + sp0 / 100) : 1);
+        if (local(s)) api.buzz(smash ? [25, 30, 20] : qq < 0.5 ? 6 : 12);
+      }
+      fx.push({ k: 'ring', x: b.x, y: b.y, t: 0.22, T: 0.22, col: P(s).color, big: smash, hc: W.hc });
+      if (fast) { smashT = 0.6; if (!api.online) slowT = 0.3 * L.fx(); shake = 0.9; }
+      if (smash) {
+        shake = Math.max(shake, 0.6); flash = 0.18;
+        fx.push({ k: 'txt', x: b.x, y: b.y + 0.6, t: 0.9, T: 0.9, s: '스매시!', col: '#ffd36a', big: 1 });
+        // 타격 섬광(pixelfx hit-spark): 바닥 기준 + 높이, 공이 날아가는 쪽으로, 흰 · 크림색(불꽃색 아님)
+        sh.spark = { x: b.x, y: b.y, hc: W.hc, o: { angle: Math.atan2(-b.vy, b.vx * (flip ? -1 : 1)), palette: ['#3a3550', '#8a84a0', '#cfc8b8', '#efe6d2', '#fff6e2', '#ffffff', '#ffffff'], seed: W.hc } };   // 셔틀을 그린 자리(라켓 면)가 정해진 뒤 shuttleView가 터뜨림
+        if (!(PXA.ok && PXA.m && PXA.m.rk)) { pfxPlay('impacts/hit-spark', b.x, 0, Object.assign({ height: Math.round(b.y * PXS.ls) }, sh.spark.o)); sh.spark = null; }
+      }
+      if (!smash && SHOTS[ti]) { fx.push({ k: 'txt', x: b.x, y: Math.max(2.35, b.y + 0.7), t: 0.8, T: 0.8, s: SHOTS[ti], col: 'rgba(255,255,255,.85)' }); }
+      // 타이밍 판정(내 손으로 친 공만): 빠름/정확/늦음 — 품질(qq)은 이미 샷 속도·정확도에 반영됨
+      const sw = W.pl[s].sw;
+      if (local(s) && !P(s).ai && ti !== SI.ss && ti !== SI.hs && sw >= 0) {
+        const good = qq >= 0.8, early = sw > SW_IDEAL;
+        fx.push({ k: 'txt', x: b.x, y: b.y + (smash ? 1.2 : 0.5), t: 0.7, T: 0.7, s: good ? '정확!' : early ? '빠름' : '늦음', col: good ? '#bfe9a8' : '#f0b27a' });
+      }
+      rkF[s] = 0.16;
+      if (!api.online) stopT = (smash ? 0.07 : qq >= 0.8 ? 0.045 : 0.025) * L.fx();
+      if (!smash && local(s) && !quiet) { if (qq >= 0.8) api.buzz([8, 20, 12]); }
+      rallyPop = 0.35;
+    }
+    /* 네트에 걸림: 그물 소리 + 깃털 두어 개가 떨어짐(도트 먼지) */
+    function netFx(y) {
+      snd('net');
+      const yy = clamp(y, 0.85, NETH);
+      for (let i = 0; i < 3; i++) dust.push({ x: (Math.random() - 0.5) * 0.15, y: yy, vx: (Math.random() - 0.5) * 0.6, vy: 0.2 + Math.random() * 0.3, t: 0.9 + Math.random() * 0.4, T: 1.3, c: '#f1ece0', fe: 1 });
+    }
+    /* 착지: 셔틀 '톡' + 작은 먼지 + 인 · 아웃 표시 */
+    function landFx(x, ok) {
+      snd('land', ok ? 1 : 0.85, ok ? 1 : 0.94);
+      fx.push({ k: 'land', x, y: 0, t: 1.2, T: 1.2, ok });
+      for (let i = 0; i < 5; i++) dust.push({ x, y: 0.02, vx: (i - 2) * 0.35 + (Math.random() - 0.5) * 0.2, vy: 0.25 + Math.random() * 0.35, t: 0.35 + Math.random() * 0.2, T: 0.55, c: i % 2 ? '#9c8a74' : '#c8b89c' });
+    }
+    const hooks = {
+      hit(s, ti, qq) { hitFx(s, ti, qq); },
+      net() { ev.n = (ev.n + 1) % 1000; netFx(W.b.y); },
+      land(x, ok) { ev.l = (ev.l + 1) % 1000; ev.ok = ok ? 1 : 0; ev.x = x; landFx(x, ok); },
+      point(r, rl) { pendingPt = { r, rl }; },
+    };
+
+    function startPoint(next) {
+      const keep = W ? W.pl.map((p) => p.x) : null;
+      W = newWorld(next);
+      if (keep && next.ng !== 1) W.pl.forEach((p, i) => { if (i !== W.srv && i !== W.rcv && fin(keep[i])) p.x = keep[i]; });
+      for (let s = 0; s < W.np; s++) { W.pl[s].rm = api.online && !simHere(s); W.pl[s].hm = !P(s).ai; }
+      mem = [{}, {}, {}, {}]; trail.length = 0; pendingPt = null; snap = null; lastRl = 0; predHc = -2;
+      for (const k in remS) remS[k].k = null;   // 새 판: 손님 스윙 번호는 첫 소식에 다시 맞춤
+      if (next.ph === 'done') {
+        phase = 'done'; W.ph = 'dead';
+        if (next.lg >= 0) { snd('crowd_cheer', 0.8); pfxWin(next.lg); }
+        return;
+      }
+      phase = 'count'; cd = (next.lg >= 0 ? CD_PT : 0) + CD_NUM + (next.ng ? 0.8 : 0); cd0 = cd;
+      banner = next.lg >= 0 ? { w: next.lg, why: next.why | 0, rl: next.rl | 0, ng: next.ng } : null;
+      if (next.lg >= 0) {
+        const m = me(), a = next.sc[0], b = next.sc[1];
+        // 득점은 관중 박수(길게 이어진 랠리일수록 조금 크게), 게임 끝은 함성, 듀스는 웅성임 — 득점 알림음은 절제
+        if (next.ng) { snd('crowd_cheer', 0.7); pfxWin(next.lg); if (m >= 0) api.sfx(m % 2 === next.lg ? 'win' : 'lose'); }
+        else snd('crowd_clap', 0.35 + Math.min(0.45, (next.rl | 0) * 0.035));
+        if (m >= 0) api.buzz(m % 2 === next.lg ? 20 : 35);
+        const deuce = !next.ng && a === b && a >= next.to - 1 && a < next.cap - 1;
+        if (deuce) { api.toast('듀스!'); setTimeout(() => { if (!gone) snd('crowd_murmur', 0.5); }, 700); }
+        if (!next.ng && Math.max(a, b) === next.cap - 1 && a === b) api.toast('다음 점수가 이겨요');
+      }
+    }
+    function doPoint(r, rl) {
+      if (!st || st.ph === 'done' || !host()) return;
+      api.setState(point(st, r.w, r.why, rl));
+    }
+
+    /* ----- online ----- */
+    const curKey = () => (st ? st.rid + '.' + st.seq : null);
+    function pollNet(now) {
+      if (!api.online) return;
+      if (api.isHost) {
+        let rem = null; try { rem = api.net.remote(); } catch (e) { rem = null; }
+        if (rem && typeof rem === 'object') for (const k in rem) {
+          const s = +k, o = rem[k];
+          if (!(s >= 0 && s < W.np) || simHere(s) || !o || typeof o !== 'object' || o.k !== curKey()) continue;
+          const p = W.pl[s], r = remS[s] || (remS[s] = { sw: -1, k: null });
+          if (fin(o.x) && fin(o.y)) { const bd = bounds(W, s); p.x = clamp(o.x, bd[0], bd[1]); p.y = Math.max(0, o.y); }
+          if (!fin(o.sw)) continue;
+          // 새 점수(key)의 첫 소식: 그 손님의 지금 스윙 번호에 맞추기만 함 — 랠리 끝 ~ 상태 도착 사이에 누른(옛 key로 보낸) 스윙이
+          // 새 판 시작에 서브로 쓰이지 않게(2026-12-15 버그: 손님 서브가 카운트 없이 바로 나감). 카운트 중(phase !== 'play')에 온 스윙도 버림
+          if (r.k !== o.k) { r.k = o.k; r.sw = o.sw; continue; }
+          if (o.sw !== r.sw) { r.sw = o.sw; if (phase === 'play' && startSwing(W, s, clamp(o.d | 0, -1, 1), hooks) && W.pl[s].sw === 0) W.pl[s].sw = 0.05; /* ~50 ms network lag */ }
+        }
+      } else {
+        let hs = null; try { hs = api.net.hostState(); } catch (e) { hs = null; }
+        if (!hs || typeof hs !== 'object' || hs.q === lastQ) return;
+        // 사건(네트 · 착지)은 key와 상관없이: 착지 직후 방장은 곧바로 다음 판 key로 넘어가므로 key를 맞춰 보면 소리를 놓침
+        if (Array.isArray(hs.v) && hs.v.length >= 4 && hs.v.every(fin)) {
+          const [nN, lN, lOk, lX] = hs.v;
+          if (evSeen && nN !== evSeen[0]) netFx(hs.b && fin(hs.b[1]) ? hs.b[1] : NETH * 0.7);
+          if (evSeen && lN !== evSeen[1]) landFx(lX, !!lOk);
+          evSeen = [nN, lN];
+        }
+        if (hs.k !== curKey()) return;
+        lastQ = hs.q;
+        // 카운트다운은 방장 시계에 맞춤: 방장이 남은 시간(c)을 보내고, 방장이 이미 판을 시작했으면(c 없음) 바로 시작
+        if (phase === 'count') {
+          if (fin(hs.c)) cd = Math.min(cd, Math.max(0, hs.c - 0.04));
+          else { cd = 0; phase = 'play'; banner = null; }
+        }
+        if (Array.isArray(hs.b) && hs.b.length >= 4 && hs.b.every(fin)) snap = { b: hs.b, at: now };
+        W.ph = ['wait', 'fly', 'dead'][hs.e | 0] || 'dead';
+        W.lt = fin(hs.lt) ? hs.lt : -1; W.rl = hs.rl | 0; W.sv = !!hs.sv;
+        if (Array.isArray(hs.p)) hs.p.forEach((a, s) => {
+          if (simHere(s) || !Array.isArray(a) || !W.pl[s]) return;
+          const p = W.pl[s]; p.nx = a[0]; p.ny = a[1];
+          if (a[2] >= 0 && (p.sw < 0 || a[2] / 100 < p.sw - 0.08)) p.sw = a[2] / 100;
+        });
+        // 타격 번호는 판(key)마다 0부터 다시 셈 → key와 묶어 비교(옛 코드: 새 판 첫 서브가 지난 판 번호와 같으면 손님 화면에서 빠지고,
+        // 판이 바뀔 때 hs = -1로 hitFx가 불려 손님 콘솔에 오류가 났음)
+        const hk = hs.k + ':' + hs.hc;
+        if (fin(hs.hc) && hk !== seenHc) {
+          if (seenHc !== -1 && hs.hc > 0 && fin(hs.ht) && hs.ht >= 0 && hs.hs >= 0 && hs.hs < W.np) {
+            if (snap) { W.b.x = snap.b[0]; W.b.y = snap.b[1]; }
+            // 내가 친 공을 이미 미리 소리 냈으면(predHc) 소리 · 진동은 빼고 그림만
+            const pre = predHc === W.hc && hs.hs === me();
+            hitFx(hs.hs, hs.ht, fin(hs.hq) ? hs.hq : 1, pre);
+          }
+          predHc = -2;
+          seenHc = hk; W.hc = hs.hc; if (fin(hs.ht)) W.ht = hs.ht; if (fin(hs.hq)) W.hq = hs.hq;
+        }
+      }
+    }
+    function guestFollow(rdt, now) {
+      for (let s = 0; s < W.np; s++) {
+        const p = W.pl[s];
+        if (simHere(s) || !fin(p.nx)) continue;
+        const k = 1 - Math.exp(-rdt * 18);
+        p.x += (p.nx - p.x) * k; p.y += (p.ny - p.y) * k;
+      }
+      if (!snap) return;
+      const b = snap.b, age = Math.min(0.15, (now - snap.at) / 1000 + 0.03) * SPD();
+      const t = { x: b[0], y: b[1], vx: b[2], vy: b[3], net: 1 };
+      if (W.ph === 'fly') for (let a = 0; a < age; a += 1 / 120) if (stepB(t, 1 / 120)) break;
+      const d = Math.hypot(t.x - W.b.x, t.y - W.b.y), k = 1 - Math.exp(-rdt * 20);
+      if (d > 1.2 || W.ph !== 'fly') Object.assign(W.b, { x: t.x, y: t.y }); else { W.b.x += (t.x - W.b.x) * k; W.b.y += (t.y - W.b.y) * k; }
+      W.b.vx = t.vx; W.b.vy = t.vy;
+    }
+    function publish(rdt) {
+      if (!api.online) return;
+      pubT -= rdt; if (pubT > 0) return; pubT = 1 / 30;
+      q = (q + 1) % 1000;
+      try {
+        if (api.isHost) {
+          const b = W.b;
+          api.net.hostSend({ k: curKey(), q, b: [r2(b.x), r2(b.y), r2(b.vx), r2(b.vy)], e: ['wait', 'fly', 'dead'].indexOf(W.ph),
+            p: W.pl.map((p) => [r2(p.x), r2(p.y), p.sw >= 0 ? Math.round(p.sw * 100) : -1]), hc: W.hc, ht: W.ht, hq: r2(W.hq), hs: W.hs, lt: W.lt, rl: W.rl, sv: W.sv ? 1 : 0,
+            c: phase === 'count' ? r2(Math.max(0, cd)) : undefined, v: [ev.n, ev.l, ev.ok ? 1 : 0, r2(ev.x)] });
+        } else {
+          const s = me(); if (s < 0) return;
+          const p = W.pl[s];
+          api.net.publish({ k: curKey(), q, x: r2(p.x), y: r2(p.y), sw: swN, d: swD });
+        }
+      } catch (e) {}
+    }
+
+    /* ----- frame ----- */
+    function frame(rdt, now) {
+      if (!st || !W) return;
+      const slowK = slowT > 0 ? 0.35 : 1; slowT = Math.max(0, slowT - rdt);
+      smashT = Math.max(0, smashT - rdt);
+      const hs = stopT > 0; stopT = Math.max(0, stopT - rdt);
+      const dt = hs ? 0 : rdt * SPD() * slowK;
+      for (let i = 0; i < 4; i++) rkF[i] = Math.max(0, rkF[i] - rdt);
+      if (bufT > 0) { bufT -= rdt; const s = meH(); if (s >= 0 && phase === 'play' && host() && startSwing(W, s, bufD, hooks)) bufT = 0; }
+      pollNet(now);
+      if (phase === 'count') {
+        const before = cd; cd -= dt;
+        if (before > CD_NUM * 0.5 && cd <= CD_NUM * 0.5) api.sfx('tick');
+        if (cd <= 0) { phase = 'play'; banner = null; }
+      }
+      const live = phase === 'play';
+      for (let s = 0; s < W.np; s++) {
+        const p = W.pl[s];
+        if (!simHere(s)) continue;
+        if (aiCtl(s)) {
+          if (live || W.ph !== 'wait') aiThink(W, s, mem[s], P(s).ai ? D(s) : DIFF[2], dt, hooks);
+          else p.mv = 0;
+        } else p.mv = inDir();
+      }
+      if (hintT > 0 && W.ph === 'fly') hintT -= rdt;
+      const guest = api.online && !api.isHost;
+      if (phase === 'done') W.ph = 'dead';
+      if (guest && aiCtl(me()) && me() >= 0) { // debug autoplay on a guest: forward the AI's swings to the host
+        const p = W.pl[me()];
+        if (p.sw >= 0 && (lastSw < 0 || p.sw < lastSw)) { swN = (swN + 1) % 1000; swD = p.sd; pubT = 0; }
+        lastSw = p.sw;
+      }
+      if (guest) {
+        const ph = W.ph; simulate(W, Math.min(dt, 0.25), hooks, false); W.ph = ph; guestFollow(rdt, now);
+        // 손님이 직접 친 공: 내 화면에서 라켓에 닿을 만하면 타격음을 바로(방장 확인은 ~1박자 늦음) — 확인 때 hitFx가 소리를 다시 내지 않음
+        const s = meH();
+        if (s >= 0 && predHc !== W.hc && W.ph === 'fly' && canHit(W, s)) {
+          const p = W.pl[s];
+          if (p.sw >= 0 && p.sw <= SW_WIN && inReach(p, s % 2, W.b)) { predHc = W.hc; hitSnd(shotType(W.b.y, p.sd), timingQ(p.sw), 1); }
+        }
+      }
+      else simulate(W, Math.min(dt, 0.25), hooks, true);
+      if (pendingPt) { const x = pendingPt; pendingPt = null; doPoint(x.r, x.rl); }
+      if (W.ph === 'fly') { trail.push({ x: W.b.x, y: W.b.y }); if (trail.length > 9) trail.shift(); } else if (trail.length) trail.shift();
+      if (W.rl !== lastRl) { lastRl = W.rl; }
+      for (let i = fx.length - 1; i >= 0; i--) { fx[i].t -= rdt; if (fx[i].t <= 0) fx.splice(i, 1); }
+      shake = Math.max(0, shake - rdt * 2.5); flash = Math.max(0, flash - rdt); rallyPop = Math.max(0, rallyPop - rdt);
+      publish(rdt);
+    }
+
+    /* ----- drawing ----- */
+    function drawPlayer(s) {
+      const p = W.pl[s], t = s % 2, col = P(s).color || '#ccc', S = lay.s;
+      const depth = s >= 2 ? -0.18 : 0.12; // doubles partner a little "behind"
+      const base = toS(p.x, p.y), fx0 = base.x, fy0 = base.y + depth * S;
+      const face = FW(t) * (flip ? -1 : 1);
+      // shadow
+      const sh = toS(p.x, 0);
+      ctx.fillStyle = 'rgba(0,0,0,.35)'; ctx.beginPath(); ctx.ellipse(sh.x, sh.y + depth * S, S * 0.38 * (1 - Math.min(0.5, p.y * 0.4)), S * 0.08, 0, 0, Math.PI * 2); ctx.fill();
+      const run = Math.sin(W.t * 14) * clamp(Math.abs(p.vx) / 4, 0, 1) * (p.y > 0 ? 0 : 1);
+      ctx.save(); ctx.translate(fx0, fy0); ctx.scale(face, 1);
+      ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+      const u = S; // 1 m in px
+      // legs
+      ctx.strokeStyle = '#2a2233'; ctx.lineWidth = Math.max(3, u * 0.13);
+      const hip = -0.9 * u, kn = p.y > 0 ? 0.25 : 0;
+      ctx.beginPath(); ctx.moveTo(0, hip); ctx.lineTo((0.18 + run * 0.25 + kn * 0.3) * u, -0.45 * u); ctx.lineTo((0.12 + run * 0.4) * u, 0); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(0, hip); ctx.lineTo((-0.12 - run * 0.25 + kn * 0.2) * u, -0.45 * u); ctx.lineTo((-0.2 - run * 0.4) * u, 0); ctx.stroke();
+      // torso
+      ctx.strokeStyle = col; ctx.lineWidth = Math.max(6, u * 0.3);
+      ctx.beginPath(); ctx.moveTo(0, hip); ctx.lineTo(0.05 * u, -1.42 * u); ctx.stroke();
+      ctx.strokeStyle = 'rgba(255,255,255,.25)'; ctx.lineWidth = Math.max(1.5, u * 0.05);
+      ctx.beginPath(); ctx.moveTo(0.06 * u, -1.0 * u); ctx.lineTo(0.08 * u, -1.38 * u); ctx.stroke();
+      // head
+      ctx.fillStyle = '#f0c9a4'; ctx.beginPath(); ctx.arc(0.08 * u, -1.65 * u, Math.max(4, u * 0.15), 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#2b1d22'; ctx.beginPath(); ctx.arc(0.04 * u, -1.7 * u, Math.max(4, u * 0.15), Math.PI * 0.95, Math.PI * 1.9); ctx.fill();
+      ctx.fillStyle = col; ctx.fillRect(-0.1 * u, -1.76 * u, 0.36 * u, Math.max(2, u * 0.05));
+      // racket arm: angle from forward horizontal (up positive)
+      let ang;
+      const serving = W.ph === 'wait' && s === W.srv;
+      if (p.sw >= 0) {
+        const k = clamp(p.sw / 0.22, 0, 1), e = 1 - Math.pow(1 - k, 3);
+        ang = (p.sd < 0 && W.b.y < 1.5) || serving ? -150 + e * 200 : 125 - e * 215;
+        if (W.ht === SI.ss || W.ht === SI.hs) ang = -150 + e * 200;
+      } else ang = serving ? -150 : 115;
+      const a = ang * Math.PI / 180, sx = 0.08 * u, sy = -1.42 * u;
+      const ex = sx + Math.cos(a) * 0.55 * u, ey = sy - Math.sin(a) * 0.55 * u;
+      const hx = sx + Math.cos(a) * 0.82 * u, hy = sy - Math.sin(a) * 0.82 * u;
+      const rx = sx + Math.cos(a) * 1.0 * u, ry = sy - Math.sin(a) * 1.0 * u;
+      ctx.strokeStyle = '#f0c9a4'; ctx.lineWidth = Math.max(3, u * 0.1);
+      ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(ex, ey); ctx.stroke();
+      ctx.strokeStyle = '#d9d2c4'; ctx.lineWidth = Math.max(1.5, u * 0.04);
+      ctx.beginPath(); ctx.moveTo(ex, ey); ctx.lineTo(hx, hy); ctx.stroke();
+      ctx.save(); ctx.translate(rx, ry); ctx.rotate(-a);
+      ctx.strokeStyle = '#e3ae45'; ctx.lineWidth = Math.max(2, u * 0.05);
+      ctx.beginPath(); ctx.ellipse(0, 0, u * 0.2, u * 0.14, 0, 0, Math.PI * 2); ctx.stroke();
+      if (rkF[s] > 0) { ctx.fillStyle = 'rgba(255,246,210,' + (rkF[s] / 0.16 * 0.8) + ')'; ctx.beginPath(); ctx.ellipse(0, 0, u * 0.26, u * 0.2, 0, 0, Math.PI * 2); ctx.fill(); }
+      ctx.strokeStyle = 'rgba(255,255,255,.35)'; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(-u * 0.18, 0); ctx.lineTo(u * 0.18, 0); ctx.moveTo(0, -u * 0.12); ctx.lineTo(0, u * 0.12); ctx.stroke();
+      ctx.restore();
+      if (p.sw >= 0 && p.sw < 0.22) { // swing arc
+        ctx.strokeStyle = 'rgba(255,240,200,' + (0.35 * (1 - p.sw / 0.22)) + ')'; ctx.lineWidth = Math.max(3, u * 0.12);
+        ctx.beginPath(); ctx.arc(sx, sy, u * 1.0, -125 * Math.PI / 180, -ang * Math.PI / 180, false); ctx.stroke();
+      }
+      ctx.restore();
+      // name tag
+      const m = me();
+      ctx.font = '700 11px "IBM Plex Sans KR", system-ui, sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'bottom';
+      const tag = s === m && !aiCtl(s) ? '나' : name(s);
+      ctx.fillStyle = 'rgba(0,0,0,.45)'; const tw = ctx.measureText(tag).width + 10;
+      rr(ctx, fx0 - tw / 2, fy0 - 2.2 * S - 16, tw, 15, 7); ctx.fill();
+      ctx.fillStyle = col; ctx.fillText(tag, fx0, fy0 - 2.2 * S - 2);
+    }
+    /* ----- 도트 선수 · 셔틀 · 먼지(저해상도 캔버스 PXS.g에) -----
+       2026-12-15 모션 점검(보기만 — 판정 · 물리 불변):
+       - 스윙 종류는 「맞을 자리」를 미리 셈해(셔틀을 앞으로 굴려 inReach) 높이 · 앞뒤로 고름: 공중 = 점프 스매시, 1.75 m 위 = 오버헤드,
+         0.85 m 아래 = 낮게 뻗기(헤어핀 · 네트 · 낮은 공), 그 사이 = 언더/허리(드라이브) · 서브 = 언더
+       - 타격 칸은 실제로 맞은 순간에 맞춤(전엔 스윙 시계 0.1초에 고정 — 일찍/늦게 맞으면 라켓이 엉뚱한 데 있을 때 셔틀이 튐)
+       - 셔틀은 맞기 직전 ~0.1초 동안 라켓 면(아틀라스 rk)으로 모였다가, 맞은 뒤 ~0.12초에 걸쳐 실제 자리로 돌아감
+       - 서브 대기: 셔틀을 왼손(hd)에 쥔 모습(코르크 아래). 여 선수 서브 그림은 왼손이 몸에 가려 작은 주먹을 그림
+       - 짧은 이동 · 뒤로 물러나기 = 잔발(shuf, 뒤로 가면 거꾸로 재생), 앞으로 빠르게 = 달리기. 멈춤 · 움직임 사이에 문턱 두 개(떨림 방지)
+       - 스윙이 끝나면 마지막 칸을 잠깐 잡았다가 준비 자세로 */
+    const pv = [0, 1, 2, 3].map(() => ({ sw: -1, kind: 'over', px: null, py: 0, vx: 0, run: 0, dir: 0, fast: 0, mov: 0, tc: -1, hc: -1, rec: 0, last: null, airSw: 0, step: 0 }));
+    const dust = [];
+    let cd0 = 0, bDraw = null;   // bDraw: 셔틀을 그린 화면 자리(시험용)
+    const sh = { a: Math.PI / 2, w: 0, o: null, ot: 0, hc: -1, pre: null };   // 셔틀 보기: 방향 a(코르크 쪽, 화면 각) · 각속도 w · 타격 뒤 어긋남 o(도트)
+    /* 단식은 같은 성별끼리(판마다 rid로 남 · 여), 복식은 편마다 남녀 한 명씩 */
+    function charOf(s) { const r = st ? (st.rid | 0) : 0; return (np() === 4 ? ((s >> 1) + s + r) : r) % 2 ? 'f' : 'm'; }
+    /* 선수 s가 지금 스윙으로 셔틀을 맞힐 때까지 남은 시간 · 그때 셔틀 자리(선수는 제자리로 가정). 없으면 null */
+    function contactOf(s) {
+      const p = W.pl[s];
+      if (W.ph !== 'fly' || p.sw < 0 || p.sw > SW_WIN || !canHit(W, s)) return null;
+      const b = { x: W.b.x, y: W.b.y, vx: W.b.vx, vy: W.b.vy, net: W.b.net }, h = 1 / 240, T = Math.max(0, SW_WIN - p.sw) + Math.max(0, p.cool);
+      for (let t = 0; t <= T + 1e-9; t += h) {
+        if (t >= p.cool && inReach(p, s % 2, b)) return { t, x: b.x, y: b.y };
+        if (stepB(b, h)) return null;
+      }
+      return null;
+    }
+    function kindOf(s) {
+      const p = W.pl[s];
+      if (p.y > 0.1) return 'jump';
+      if (W.ph === 'wait' || (W.sv && W.hs === s)) return 'under';
+      const c = contactOf(s), y = (c ? c.y : W.b.y) - p.y;
+      return y >= 1.75 ? 'over' : y < 0.85 ? 'low' : 'under';
+    }
+    /* 보기용 상태: 화면 속도(손님 화면의 남 선수도 위치 변화로), 달린 거리, 스윙 종류 · 맞은 순간, 발소리 · 착지 소리 */
+    function updPv(rdt) {
+      const mh = meH();
+      for (let s = 0; s < W.np; s++) {
+        const p = W.pl[s], v = pv[s];
+        if (v.px == null || !(rdt > 0)) { v.px = p.x; v.py = p.y; v.sw = p.sw; v.hc = W.hc; continue; }
+        const vx = (p.x - v.px) / rdt;
+        v.vx += (vx - v.vx) * Math.min(1, rdt * 12);
+        v.run += Math.abs(p.x - v.px);
+        v.step += (p.x - v.px) * FW(s % 2);   // 앞(네트 쪽) +, 뒤 −
+        // 움직임 문턱 둘: 0.7 m/s 넘으면 움직임, 0.35 아래로 내려와야 멈춤(문턱 근처에서 준비 ↔ 달리기가 떨리지 않게)
+        const av = Math.abs(v.vx);
+        v.mov = v.mov ? av > 0.35 : av > 0.7;
+        // 발소리: 빠르게 달리다 방향을 확 바꿀 때 코트화 '끽'
+        const d = av > 1.2 ? Math.sign(v.vx) : 0;
+        if (av > 3) v.fast = 0.35; else v.fast = Math.max(0, v.fast - rdt);
+        if (d && v.dir && d !== v.dir && v.fast > 0 && p.y <= 0.01) snd('step', s === mh ? 0.5 : 0.3, 0.95 + 0.1 * Math.random());
+        if (d) v.dir = d;
+        // 점프 착지: 둔탁한 소리 + 발 먼지
+        if (v.py > 0.25 && p.y <= 0.01) {
+          snd('jump_land', s === mh ? 0.6 : 0.4);
+          for (let i = 0; i < 4; i++) dust.push({ x: p.x + (i < 2 ? -0.15 : 0.15), y: 0.02, vx: (i < 2 ? -1 : 1) * (0.5 + Math.random() * 0.4), vy: 0.2 + Math.random() * 0.2, t: 0.35, T: 0.35, c: '#b8a68c' });
+        }
+        if (p.y <= 0.01) v.airSw = 0;
+        // 새 스윙: 동작 고르기 + 휘두르는 소리(내 스윙은 누를 때 이미 냄)
+        if (p.sw >= 0 && (v.sw < 0 || p.sw + 1e-6 < v.sw)) {
+          v.kind = kindOf(s); v.tc = -1;
+          if (p.y > 0.1) v.airSw = 1;
+          if (s !== mh) snd('swing', 0.4);
+        }
+        // 맞은 순간(타격 번호가 바뀌고 친 사람이 나): 스윙 시계를 적어 둠 → 그때 타격 칸
+        if (W.hc !== v.hc && W.hs === s && p.sw >= 0) v.tc = p.sw;
+        v.hc = W.hc;
+        if (p.sw < 0 && v.sw >= 0) v.rec = 0.09;   // 스윙이 끝남: 마지막 칸을 잠깐
+        else v.rec = Math.max(0, v.rec - rdt);
+        v.sw = p.sw; v.px = p.x; v.py = p.y;
+      }
+    }
+    /* 스윙 칸 번호: 맞기 전 = 백스윙(0 … hit−1, 0.1초에 걸쳐, 그 뒤엔 마지막 백스윙 칸에서 기다림), 맞은 순간 = hit 칸 0.06초, 그 뒤 = 팔로스루.
+       헛스윙(맞지 않고 0.16초 지남)도 같은 흐름 */
+    function swingIdx(p, v, n, ci) {
+      const tc = v.tc >= 0 ? v.tc : p.sw > SW_IDEAL + 0.06 ? SW_IDEAL + 0.06 : -1;
+      if (tc < 0) return ci > 0 ? Math.min(ci - 1, Math.floor(p.sw / SW_IDEAL * ci)) : 0;
+      const u = p.sw - tc;
+      if (u < 0.06 || ci >= n - 1) return ci;
+      return Math.min(n - 1, ci + 1 + Math.floor((u - 0.06) / Math.max(0.08, SW_END - tc - 0.06) * (n - ci - 1)));
+    }
+    /* 지금 그릴 칸: [x, y, 동작, 칸 번호] */
+    function poseOf(s) {
+      const p = W.pl[s], v = pv[s], ch = charOf(s), A = PXA.m.c[ch], H = PXA.m.hit[ch];
+      const R = (an, i) => { const F = A[an]; i = clamp(i, 0, F.length - 1); return [F[i][0], F[i][1], an, i]; };
+      if (phase === 'count' && banner && cd > CD_NUM) { const k = s % 2 === banner.w ? 'win' : 'lose'; return R(k, Math.floor((cd0 - cd) * 7)); }
+      if (phase === 'done' && st && (st.w === 0 || st.w === 1)) { const k = s % 2 === st.w ? 'win' : 'lose'; return R(k, 99); }
+      if (p.sw >= 0) {
+        const k = A[v.kind] ? v.kind : 'over', ci = H[k] != null ? H[k] : 2;
+        return (v.last = R(k, swingIdx(p, v, A[k].length, ci)));
+      }
+      if (v.rec > 0 && v.last) return v.last;
+      if (p.y > 0.06) return R('air', v.airSw ? 1 : 0);
+      if (W.ph === 'wait' && s === W.srv) return R('serve', 0);
+      if (v.mov) {
+        const fwd = Math.sign(v.vx) * FW(s % 2) > 0;
+        if (fwd && Math.abs(v.vx) > 2.6) return R('run', Math.floor(v.run * 3.4) % A.run.length);
+        const n = A.shuf.length, k = Math.floor(Math.abs(v.step) * 5.5) % n;   // 잔발: 한 걸음 ~0.18 m, 뒤로 가면 거꾸로
+        return R('shuf', v.step >= 0 ? k : n - 1 - k);
+      }
+      return R('ready', Math.floor(performance.now() / 160 + s * 1.7) % A.ready.length);
+    }
+    const depOf = (s) => (W.np === 4 ? (s >= 2 ? -Math.round(0.16 * PXS.ls) : Math.round(0.1 * PXS.ls)) : 0);   // 복식: 뒤쪽 짝은 조금 위(멀리)
+    const faceR = (s) => FW(s % 2) * (flip ? -1 : 1) > 0;
+    /* 선수 s의 그림 칸 fr에서 라켓 머리(rk) · 왼손(hd)의 도트 좌표 */
+    function rkAt(s, an, i) {
+      const r = PXA.m.rk && PXA.m.rk[charOf(s)][an] && PXA.m.rk[charOf(s)][an][i]; if (!r) return null;
+      const p = W.pl[s], b = toL(p.x, p.y);
+      return { x: b.x + (faceR(s) ? r[0] : -r[0]), y: b.y + depOf(s) + r[1] };
+    }
+    function handAt(s) {
+      const h = PXA.m.hd && PXA.m.hd[charOf(s)]; if (!h) return null;
+      const p = W.pl[s], b = toL(p.x, p.y);
+      return { x: b.x + (faceR(s) ? h[0] : -h[0]), y: b.y + depOf(s) + h[1], draw: !!h[2] };
+    }
+    function drawPx(s) {
+      const g = PXS.g, m = PXA.m, p = W.pl[s], fr = poseOf(s);
+      const right = faceR(s), dep = depOf(s);
+      const b = toL(p.x, p.y), f = toL(p.x, 0);
+      const sw = Math.max(3, Math.round(PXS.ls * 0.34 * (1 - Math.min(0.5, p.y * 0.4))));
+      g.fillStyle = 'rgba(0,0,0,.32)'; g.fillRect(f.x - sw, f.y + dep, sw * 2 + 1, 1); g.fillRect(f.x - sw + 2, f.y + dep + 1, sw * 2 - 3, 1);
+      g.save(); g.translate(b.x, b.y + dep); if (!right) g.scale(-1, 1);
+      g.drawImage(PXA.img, fr[0], fr[1], m.cw, m.ch, -m.ax, -m.ay, m.cw, m.ch);
+      g.drawImage(pxaTint(P(s).color), fr[0], fr[1], m.cw, m.ch, -m.ax, -m.ay, m.cw, m.ch);
+      g.restore();
+      pv[s].fr = fr;
+    }
+    /* 도트 선 긋기(1칸 굵기) */
+    function pline(g, x0, y0, x1, y1) {
+      const n = Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0), 1);
+      for (let i = 0; i <= n; i++) g.fillRect(Math.round(x0 + (x1 - x0) * i / n), Math.round(y0 + (y1 - y0) * i / n), 1, 1);
+    }
+    /* 셔틀 보기 자리 · 방향(그리기 전에 한 번): 맞기 직전엔 라켓 면으로 모으고, 맞은 뒤엔 어긋남을 줄여 감. 방향은 용수철(뒤집힘) */
+    function shuttleView(rdt) {
+      const b = W.b, c = toL(b.x, b.y), us = PXA.ok && PXA.m && PXA.m.rk, z = PXS.D < 1.6 ? 2 : 1;
+      let ox = 0, oy = 0, hold = null;
+      if (W.ph === 'wait' && us && W.pl[W.srv]) {   // 서브 대기: 왼손에 쥠
+        const h = handAt(W.srv);
+        if (h) { hold = h; ox = h.x - c.x; oy = h.y + 4 * z - c.y; }
+        sh.o = null; sh.hc = W.hc;
+      } else if (W.ph === 'fly' && us) {
+        if (W.hc !== sh.hc) {   // 막 맞음: 친 사람의 타격 칸 라켓 머리와의 어긋남을 적어 둠
+          sh.hc = W.hc; sh.o = null; sh.ot = 0;
+          const s = W.hs;
+          if (s >= 0 && W.pl[s]) {
+            const v = pv[s], k = PXA.m.c[charOf(s)][v.kind] ? v.kind : 'over', ci = PXA.m.hit[charOf(s)][k];
+            const r = rkAt(s, W.sv ? 'under' : k, W.sv ? PXA.m.hit[charOf(s)].under : ci);
+            if (r) sh.o = { x: r.x - c.x, y: r.y - c.y };
+          }
+          // 타격 고리 · 스매시 섬광도 라켓 면 자리로
+          for (const f of fx) if (f.k === 'ring' && f.hc === W.hc && sh.o) f.o = { x: sh.o.x, y: sh.o.y };
+          if (sh.spark && sh.spark.hc === W.hc) {
+            const o = sh.o || { x: 0, y: 0 }, wx = o.x / PXS.ls * (flip ? -1 : 1), wy = -o.y / PXS.ls;
+            pfxPlay('impacts/hit-spark', sh.spark.x + wx, 0, Object.assign({ height: Math.round((sh.spark.y + wy) * PXS.ls) }, sh.spark.o));
+          }
+          sh.spark = null;
+        }
+        if (sh.o) {
+          if (!(stopT > 0)) sh.ot += rdt * SPD();
+          const k = Math.max(0, 1 - sh.ot / 0.12), e = k * k;
+          ox = sh.o.x * e; oy = sh.o.y * e;
+          if (k <= 0) sh.o = null;
+        } else {   // 맞기 직전(~0.1 s): 스윙 중인 받는 쪽 선수의 라켓 면으로 모음
+          for (let s = 0; s < W.np; s++) {
+            const p = W.pl[s]; if (p.sw < 0) continue;
+            const t = contactOf(s); if (!t || t.t > 0.1) continue;
+            const v = pv[s], ch = charOf(s), k = PXA.m.c[ch][v.kind] ? v.kind : 'over';
+            const r = rkAt(s, k, PXA.m.hit[ch][k]); if (!r) continue;
+            const q = toL(t.x, t.y), a = 1 - t.t / 0.1;
+            ox = (r.x - q.x) * a; oy = (r.y - q.y) * a; break;
+          }
+        }
+      }
+      sh.hold = hold;
+      // 어긋남 상한 2.2 m(점프 스매시는 판정이 라켓보다 2 m 가까이 위에서도 맞음 — 그 이상은 잘못된 표시로 보고 자름)
+      const lim = 2.2 * PXS.ls, ol = Math.hypot(ox, oy); if (ol > lim) { ox *= lim / ol; oy *= lim / ol; }
+      // 방향: 코르크가 날아가는 쪽 — 각속도 용수철(맞은 직전 방향에서 새 방향으로 ~0.08초에 뒤집힘, 살짝 넘침)
+      const sp = Math.hypot(b.vx, b.vy);
+      let ta = sh.a;
+      if (W.ph === 'wait') ta = Math.PI / 2;
+      else if (sp > 0.3) ta = Math.atan2(-b.vy, b.vx * (flip ? -1 : 1));   // 화면 각(아래 +)
+      const wrap = (x) => x - 2 * Math.PI * Math.round(x / (2 * Math.PI));
+      const dt = Math.min(0.05, stopT > 0 ? 0 : rdt * SPD()), om = 46;
+      if (!fin(sh.a) || !fin(sh.w) || W.ph === 'wait' || !(dt > 0) && W.ph !== 'fly') { sh.a = ta; sh.w = 0; }
+      else {   // 잘게 나눠 적분(큰 dt에서 용수철이 터지지 않게)
+        const n = Math.ceil(dt / 0.004), h = dt / n;
+        for (let i = 0; i < n; i++) { const da = wrap(ta - sh.a); sh.w += (om * om * da - 2 * 0.55 * om * sh.w) * h; sh.a = wrap(sh.a + sh.w * h); }
+      }
+      return { x: c.x + Math.round(ox), y: c.y + Math.round(oy), hold, sp };
+    }
+    function drawShuttlePx(rdt) {
+      const g = PXS.g, b = W.b, v = shuttleView(rdt), SPR = shuttleSprites(), N = SPR.length;
+      const z = PXS.D < 1.6 ? 2 : 1;   // 도트가 잘면 셔틀을 2배로(작은 폰에서도 보이게)
+      bDraw = lay ? [v.x / PXS.k, v.y / PXS.k] : null;
+      if (W.ph === 'dead' && !W.land) return;
+      // 그림자: 바닥에 셔틀 자리 점(높을수록 옅고 작게)
+      if (W.ph !== 'wait') {
+        const f = toL(b.x, 0), hh = clamp(b.y / 6, 0, 1), w2 = Math.round(3 - hh * 1.5);
+        g.fillStyle = 'rgba(0,0,0,' + (0.42 - 0.26 * hh) + ')'; g.fillRect(v.x - w2, f.y, w2 * 2 + 1, 1);
+        if (hh < 0.4) g.fillRect(v.x - w2 + 1, f.y + 1, w2 * 2 - 1, 1);
+      }
+      const fast = v.sp > 14;
+      if (trail.length > 1 && W.ph === 'fly' && v.sp > 4) {   // 지나온 길: 빠를수록 길고 진하게(빠르면 금빛), 끝으로 갈수록 옅게
+        const n = Math.min(trail.length, 2 + Math.round(v.sp / 3.2)), T0 = trail.length - n;
+        let q0 = toL(trail[T0].x, trail[T0].y);
+        const dx = v.x - toL(b.x, b.y).x, dy = v.y - toL(b.x, b.y).y;   // (타격 뒤 어긋남만큼 자취도 같이)
+        for (let i = T0 + 1; i <= trail.length; i++) {
+          const q1 = i < trail.length ? toL(trail[i].x, trail[i].y) : toL(b.x, b.y), a = (i - T0) / n;
+          g.fillStyle = fast ? 'rgba(255,214,120,' + (0.65 * a) + ')' : 'rgba(255,255,255,' + (0.1 + 0.25 * a * Math.min(1, v.sp / 14)) + ')';
+          pline(g, q0.x + dx, q0.y + dy, q1.x + dx, q1.y + dy); q0 = q1;
+        }
+      }
+      const ai = ((Math.round(sh.a / (2 * Math.PI / N)) % N) + N) % N, S0 = SPR[0].width, hz = (S0 * z) >> 1;
+      if (smashT > 0 && W.ph === 'fly' && trail.length > 2) {   // 스매시 잔상
+        g.globalAlpha = 0.35 * Math.min(1, smashT / 0.3) * L.fx();
+        const c0 = toL(b.x, b.y), ex = v.x - c0.x, ey = v.y - c0.y;
+        for (let i = 1; i < trail.length - 1; i += 3) { const q = toL(trail[i].x, trail[i].y); g.drawImage(SPR[ai], q.x + ex - hz, q.y + ey - hz, S0 * z, S0 * z); }
+        g.globalAlpha = 1;
+      }
+      g.drawImage(SPR[ai], v.x - hz, v.y - hz, S0 * z, S0 * z);
+      if (v.hold && v.hold.draw) {   // 여 선수 서브: 셔틀을 쥔 작은 주먹(몸에 가린 왼팔 끝)
+        const h = v.hold;
+        g.fillStyle = '#0b0708'; g.fillRect(h.x - 2, h.y - 2, 4, 4);
+        g.fillStyle = '#f2a57a'; g.fillRect(h.x - 1, h.y - 1, 2, 2);
+      }
+    }
+    function stepDust(rdt) {
+      for (let i = dust.length - 1; i >= 0; i--) {
+        const d = dust[i]; d.t -= rdt;
+        if (d.t <= 0) { dust.splice(i, 1); continue; }
+        if (d.fe) { d.vy = Math.max(-0.5, d.vy - 2.2 * rdt); d.vx = Math.sin(d.t * 9) * 0.5; } else { d.vy -= 3 * rdt; d.vx *= Math.max(0, 1 - rdt * 4); }
+        d.x += d.vx * rdt; d.y = Math.max(0, d.y + d.vy * rdt);
+      }
+      if (dust.length > 60) dust.splice(0, dust.length - 60);
+    }
+    function drawDust() {
+      const g = PXS.g;
+      for (const d of dust) {
+        const q = toL(d.x, d.y);
+        g.globalAlpha = Math.min(1, d.t / d.T * 1.6); g.fillStyle = d.c;
+        g.fillRect(q.x, q.y, d.fe ? 2 : 1, 1);
+      }
+      g.globalAlpha = 1;
+      // 타격 고리(도트 원): 선수 색, 스매시는 크게
+      for (const f of fx) {
+        if (f.k !== 'ring') continue;
+        const k = f.t / f.T, c = toL(f.x, f.y); if (f.o) { c.x += f.o.x; c.y += f.o.y; }
+        const r = Math.round((1 - k) * (f.big ? 0.9 : 0.5) * PXS.ls) + 2;
+        g.globalAlpha = k * 0.9; g.fillStyle = f.col || '#fff';
+        const n = Math.max(8, Math.round(r * 6));
+        for (let i = 0; i < n; i++) { const a = i / n * Math.PI * 2; g.fillRect(c.x + Math.round(Math.cos(a) * r), c.y + Math.round(Math.sin(a) * r), 1, 1); }
+        g.globalAlpha = 1;
+      }
+    }
+    /* 이름표(원래 해상도) */
+    function drawTags() {
+      const m = me();
+      ctx.font = '700 11px "IBM Plex Sans KR", system-ui, sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'bottom';
+      for (let s = 0; s < W.np; s++) {
+        const p = W.pl[s], c = toS(p.x, p.y), y = c.y + depOf(s) / PXS.k - (FIG + 6) / PXS.k;
+        const tag = s === m && !aiCtl(s) ? '나' : name(s), col = P(s).color;
+        ctx.fillStyle = 'rgba(0,0,0,.45)'; const tw = ctx.measureText(tag).width + 10;
+        rr(ctx, c.x - tw / 2, y - 15, tw, 15, 7); ctx.fill();
+        ctx.fillStyle = col; ctx.fillText(tag, c.x, y - 1);
+      }
+    }
+    /* pixelfx: 게임 좌표 → 화면(CSS) 좌표로 틀기. 없으면 조용히 넘어감 */
+    let pfx = null;
+    function pfxPlay(id, x, y, o) { if (!pfx || !lay) return; sndN['fx:' + id] = (sndN['fx:' + id] || 0) + 1; try { const c = toS(x, y); pfx.play(id, c.x, c.y, o); } catch (e) {} }
+    /* 게임을 딴 편: 선수 머리 위에 작은 금빛 터짐(절제) */
+    function pfxWin(t) { if (!W) return; for (let s = 0; s < W.np; s++) if (s % 2 === t) pfxPlay('pickups/collect-burst', W.pl[s].x, W.pl[s].y + 2.1, { palette: 'gold', seed: (st ? st.seq : 0) * 4 + s }); }
+    function drawFx() {
+      for (const f of fx) {
+        const k = f.t / f.T, c = toS(f.x, f.y);
+        if (f.k === 'ring' && !PXS.c) {
+          ctx.strokeStyle = hexA(f.col, k * 0.9); ctx.lineWidth = f.big ? 4 : 2.5;
+          ctx.beginPath(); ctx.arc(c.x, c.y, (1 - k) * (f.big ? 40 : 22) + 4, 0, Math.PI * 2); ctx.stroke();
+          if (f.big) for (let i = 0; i < 8; i++) {
+            const an = i * Math.PI / 4 + 0.3, r0 = 10 + (1 - k) * 30, r1 = r0 + 14 * k;
+            ctx.beginPath(); ctx.moveTo(c.x + Math.cos(an) * r0, c.y + Math.sin(an) * r0); ctx.lineTo(c.x + Math.cos(an) * r1, c.y + Math.sin(an) * r1); ctx.stroke();
+          }
+        } else if (f.k === 'txt') {
+          ctx.globalAlpha = Math.min(1, k * 2);
+          ctx.font = (f.big ? 26 : 16) + 'px "Black Han Sans", sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+          const y = c.y - (1 - k) * 24, x = clamp(c.x, 50, cv.w - 50);
+          ctx.lineWidth = 4; ctx.strokeStyle = 'rgba(0,0,0,.6)'; ctx.strokeText(f.s, x, Math.max(20, y)); ctx.fillStyle = f.col; ctx.fillText(f.s, x, Math.max(20, y));
+          ctx.globalAlpha = 1;
+        } else if (f.k === 'land') {
+          ctx.globalAlpha = Math.min(1, k * 1.5);
+          ctx.strokeStyle = f.ok ? '#8fe39a' : '#ff7a66'; ctx.lineWidth = 2.5;
+          ctx.beginPath(); ctx.ellipse(c.x, c.y + 0.05 * lay.s, 10 + (1 - k) * 14, 4 + (1 - k) * 4, 0, 0, Math.PI * 2); ctx.stroke();
+          ctx.font = '700 12px "IBM Plex Sans KR", sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'bottom';
+          ctx.fillStyle = f.ok ? '#8fe39a' : '#ff7a66'; ctx.fillText(f.ok ? '인' : '아웃', clamp(c.x, 20, cv.w - 20), c.y - 8);
+          ctx.globalAlpha = 1;
+        }
+      }
+    }
+    function teamName(t) { return np() === 4 ? name(t) + '·' + name(t + 2) : name(t); }
+    function drawHud() {
+      if (!st) return;
+      const w = cv.w, y0 = 6, bh = 54;
+      const sides = flip ? [1, 0] : [0, 1];
+      const bw = Math.min(140, (w - 100) / 2);
+      sides.forEach((t, i) => {
+        const x = i === 0 ? 8 : w - 8 - bw, col = P(t).color;
+        ctx.fillStyle = 'rgba(34,28,46,.88)'; rr(ctx, x, y0, bw, bh, 12); ctx.fill();
+        ctx.fillStyle = col; rr(ctx, x, y0, 6, bh, 3); ctx.fill();
+        ctx.font = '600 11px "IBM Plex Sans KR", system-ui, sans-serif'; ctx.textBaseline = 'top'; ctx.textAlign = i === 0 ? 'left' : 'right';
+        let nm = teamName(t); const tx = i === 0 ? x + 14 : x + bw - 46;   // 오른쪽 칸은 core 메뉴 단추(☰) 자리를 비움
+        while (ctx.measureText(nm).width > bw - (i === 0 ? 26 : 62) && nm.length > 2) nm = nm.slice(0, -2) + '…';
+        ctx.fillStyle = '#ab9fb8'; ctx.fillText(nm, tx, y0 + 6);
+        ctx.font = '700 28px "IBM Plex Mono", ui-monospace, monospace'; ctx.fillStyle = '#f2e9d8';
+        ctx.fillText(String(st.sc[t]), tx, y0 + 20);
+        // serve marker
+        if (st.st === t) { const mx = i === 0 ? x + bw - 18 : x + 18; drawMiniShuttle(mx, y0 + 34); }
+        if (st.bo === 3) for (let k = 0; k < 2; k++) {
+          const gx = i === 0 ? x + bw - 40 + k * 10 : x + 30 + k * 10;
+          ctx.fillStyle = k < st.g[t] ? '#e3ae45' : 'rgba(242,233,216,.18)'; ctx.beginPath(); ctx.arc(gx, y0 + 12, 3.5, 0, Math.PI * 2); ctx.fill();
+        }
+      });
+      // centre: mini court with the serve diagonal
+      const mw = Math.min(70, w - 2 * bw - 30), mh = mw * 0.5, mx = w / 2 - mw / 2, my = y0 + 2;
+      ctx.strokeStyle = 'rgba(242,233,216,.6)'; ctx.lineWidth = 1; ctx.fillStyle = 'rgba(28,102,80,.8)';
+      ctx.fillRect(mx, my, mw, mh); ctx.strokeRect(mx + 0.5, my + 0.5, mw - 1, mh - 1);
+      ctx.beginPath(); ctx.moveTo(mx + mw / 2, my); ctx.lineTo(mx + mw / 2, my + mh); ctx.moveTo(mx, my + mh / 2); ctx.lineTo(mx + mw * 0.36, my + mh / 2); ctx.moveTo(mx + mw * 0.64, my + mh / 2); ctx.lineTo(mx + mw, my + mh / 2); ctx.stroke();
+      if (W) {
+        const even = st.sc[st.st] % 2 === 0;
+        // server's team on screen left or right; right court of a left-side team = bottom half
+        const srvLeft = (st.st === 0) !== flip;
+        const sq = (left, rightCourt) => ({ x: left ? mx + 1 : mx + mw * 0.64, y: (left === rightCourt) ? my + mh / 2 : my + 1, w: mw * 0.36 - 1, h: mh / 2 - 1 });
+        const a = sq(srvLeft, even), b = sq(!srvLeft, even);
+        ctx.fillStyle = hexA(P(st.st).color, 0.75); ctx.fillRect(a.x, a.y, a.w, a.h);
+        ctx.fillStyle = hexA(P(1 - st.st).color, 0.45); ctx.fillRect(b.x, b.y, b.w, b.h);
+        ctx.strokeStyle = '#ffd36a'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.moveTo(a.x + a.w / 2, a.y + a.h / 2); ctx.lineTo(b.x + b.w / 2, b.y + b.h / 2); ctx.stroke();
+      }
+      ctx.font = '600 10px "IBM Plex Sans KR", system-ui, sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'top'; ctx.fillStyle = '#ab9fb8';
+      ctx.fillText((st.bo === 3 ? st.gn + '게임 · ' : '') + st.to + '점', w / 2, my + mh + 3);
+      // rally counter
+      if (W && (W.ph === 'fly' || W.ph === 'dead') && W.rl > 1) {
+        const k = 1 + rallyPop * 1.2, big = W.rl >= 10;
+        ctx.save(); ctx.translate(w / 2, y0 + bh + 16); ctx.scale(k, k);
+        ctx.font = '700 15px "IBM Plex Sans KR", sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.fillStyle = big ? '#ffd36a' : '#f2e9d8'; ctx.fillText('랠리 ' + W.rl, 0, 0);
+        ctx.restore();
+      }
+    }
+    function drawMiniShuttle(x, y) {
+      ctx.fillStyle = '#f2e9d8'; ctx.beginPath(); ctx.moveTo(x - 6, y - 8); ctx.lineTo(x + 6, y - 8); ctx.lineTo(x + 2, y + 2); ctx.lineTo(x - 2, y + 2); ctx.closePath(); ctx.fill();
+      ctx.fillStyle = '#e3ae45'; ctx.beginPath(); ctx.arc(x, y + 4, 3.5, 0, Math.PI * 2); ctx.fill();
+    }
+    function centerText(lines) {
+      const cy = toS(0, 4.4).y;
+      for (const ln of lines) {
+        ctx.font = ln.f; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.lineWidth = 5; ctx.strokeStyle = 'rgba(10,8,14,.7)'; ctx.strokeText(ln.t, cv.w / 2, cy + ln.y);
+        ctx.fillStyle = ln.c || '#f2e9d8'; ctx.fillText(ln.t, cv.w / 2, cy + ln.y);
+      }
+    }
+    function predictLabel() {
+      const s = meH(); if (s < 0 || !W) return '';
+      const t = s % 2, p = W.pl[s];
+      if (W.ph === 'wait') return W.srv === s ? (Math.sign(inDir()) * FW(t) > 0 ? '숏 서브' : '하이 서브') : '';
+      if (!canHit(W, s)) return '';
+      // height when the shuttle comes near me
+      const b = Object.assign({}, W.b); let y = null, te = -1;
+      for (let k = 0; k < 90; k++) { if (inReach(p, t, b)) { y = b.y; te = k / 60; break; } if (stepB(b, 1 / 60)) break; }
+      if (y == null) return '';
+      bS.classList.toggle('go', te <= 0.16);
+      return SHOTS[shotType(y, Math.sign(inDir()) * FW(t))];
+    }
+    /* 세로 화면 카메라(보기만): 셔틀 쪽으로 + 날아가는 쪽 조금 앞을 보되, 내 선수는 늘 화면 안(가장자리 1.2 m 여유).
+       서브 대기는 서브 · 받는 사람 가운데. 부드럽게(시간 상수 ~0.3 s, 초속 16 m 한도) + 도트 단위로 맞춰 배경 · 선수가 같이 움직임 */
+    function camUpd(rdt) {
+      if (!lay.port) return;
+      const sx = (x) => (flip ? -x : x), HW = lay.hw, lim = Math.max(0, XL - HW), b = W.b;
+      let tx;
+      if (W.ph === 'wait' || phase === 'count') tx = (sx(W.pl[W.srv].x) + sx(W.pl[W.rcv].x)) / 2;
+      else tx = sx(b.x) + clamp(sx(b.vx) * 0.22, -1.6, 1.6);
+      const m = me();
+      if (m >= 0 && W.pl[m]) { const f = sx(W.pl[m].x), mg = Math.min(1.2, HW * 0.4); tx = clamp(tx, f - HW + mg, f + HW - mg); }
+      tx = clamp(tx, -lim, lim);
+      if (cam.x == null || !fin(cam.x)) cam.x = tx;
+      else {
+        const d = (tx - cam.x) * (1 - Math.exp(-Math.min(0.1, rdt) * 3.5)), mx = 16 * Math.min(0.1, rdt);
+        cam.x += clamp(d, -mx, mx);
+      }
+      const px = Math.round(cam.x * PXS.ls);
+      lay.cx = lay.cx0 - px / PXS.k; PXS.bx = -PXS.E - px;
+    }
+    /* 셔틀이 화면 밖(좌우): 가장자리에 화살표 + 셔틀 표시(높이 맞춤) */
+    function drawEdge() {
+      if (!lay.port || W.ph !== 'fly') return;
+      const c = toS(W.b.x, W.b.y), w = cv.w;
+      if (c.x >= 6 && c.x <= w - 6) return;
+      const left = c.x < 6, x = left ? 16 : w - 16, y = clamp(c.y, lay.top + 10, lay.fy - 10);
+      ctx.fillStyle = 'rgba(10,8,14,.6)'; rr(ctx, x - 13, y - 15, 26, 30, 8); ctx.fill();
+      ctx.fillStyle = '#ffd36a'; ctx.beginPath();
+      const d = left ? -1 : 1; ctx.moveTo(x + d * 11, y); ctx.lineTo(x + d * 4, y - 6); ctx.lineTo(x + d * 4, y + 6); ctx.closePath(); ctx.fill();
+      ctx.fillStyle = '#f6f2e8'; ctx.beginPath(); ctx.arc(x - d * 3, y, 4, 0, Math.PI * 2); ctx.fill();
+    }
+    /* 세로 화면 위쪽 띠: 코트 전체를 작게(선수 · 셔틀 점, 지금 보이는 범위 틀) — 카메라 밖 상대 · 셔틀을 읽게 */
+    function drawOverview() {
+      if (!lay.port) return;
+      const w = cv.w, x0 = 12, ww = w - 24, y0 = OVY, hh = OVH, mx = ww / (2 * XL), my = (hh - 12) / 8.2, fy = y0 + hh - 6;
+      const X = (x) => x0 + ww / 2 + (flip ? -x : x) * mx, Y = (y) => fy - y * my;
+      ctx.fillStyle = 'rgba(14,11,20,.62)'; rr(ctx, x0 - 4, y0, ww + 8, hh, 9); ctx.fill();
+      ctx.fillStyle = 'rgba(38,95,72,.9)'; ctx.fillRect(X(-HL), fy, X(HL) - X(-HL), 2);
+      ctx.fillStyle = 'rgba(233,227,212,.55)'; [-HL, -SSL, SSL, HL].forEach((x) => ctx.fillRect(Math.round(X(x)), fy - 1, 1, 4));
+      ctx.fillStyle = '#e9e3d4'; ctx.fillRect(Math.round(X(0)) - 1, Y(NETH), 2, NETH * my);
+      const vx0 = X(0) + (cam.x == null ? 0 : cam.x) * mx - lay.hw * mx;   // 지금 보이는 범위
+      ctx.strokeStyle = 'rgba(255,211,106,.55)'; ctx.lineWidth = 1; ctx.strokeRect(Math.round(vx0) + 0.5, y0 + 3.5, Math.round(lay.hw * 2 * mx), hh - 7);
+      const m = me();
+      for (let s = 0; s < W.np; s++) {
+        const p = W.pl[s], px = X(p.x), py = Y(p.y) - 6;
+        ctx.fillStyle = P(s).color || '#ccc'; rr(ctx, px - 3, py - 5, 6, 11, 3); ctx.fill();
+        if (s === m && !aiCtl(s)) { ctx.strokeStyle = '#f2e9d8'; ctx.lineWidth = 1.5; rr(ctx, px - 4.5, py - 6.5, 9, 14, 4); ctx.stroke(); }
+      }
+      if (W.ph !== 'dead') {
+        const by = Math.max(y0 + 4, Y(W.b.y));
+        ctx.fillStyle = '#f6f2e8'; ctx.beginPath(); ctx.arc(X(W.b.x), by, 2.6, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = 'rgba(10,8,14,.8)'; ctx.lineWidth = 1; ctx.stroke();
+      }
+    }
+    let labT = 0, labS = '';
+    function draw(rdt) {
+      if (!lay || !W) return;
+      updPv(rdt); stepDust(rdt);
+      // 판(도트): 배경 → 선수 → 셔틀 → 먼지 · 고리를 저해상도에 그리고 최근접으로 키워 붙임(흔들림도 도트 단위)
+      const g = PXS.g, usePx = PXA.ok && PXA.m;
+      g.setTransform(1, 0, 0, 1, 0, 0); g.globalAlpha = 1; g.imageSmoothingEnabled = false;
+      camUpd(rdt);
+      g.drawImage(PXS.bg, PXS.bx, 0);
+      const order = W.pl.map((_, i) => i).sort((a, b) => (b >= 2) - (a >= 2));
+      if (usePx) for (const s of order) drawPx(s);
+      drawShuttlePx(rdt); drawDust();
+      cv.clear();
+      let ox = 0, oy = 0;
+      if (shake > 0) { const a = shake * 4 * L.fx() * PXS.k; ox = Math.round((Math.random() - 0.5) * a); oy = Math.round((Math.random() - 0.5) * a); }
+      ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(PXS.c, ox * PXS.D, oy * PXS.D, PXS.lw * PXS.D, PXS.lh * PXS.D);
+      ctx.restore();
+      ctx.save(); ctx.translate(ox / PXS.k, oy / PXS.k);
+      if (!usePx) for (const s of order) drawPlayer(s);   // 도트 그림을 못 불러오면 옛 코드 그림
+      else drawTags();
+      drawFx();
+      ctx.restore();
+      drawEdge(); drawOverview();
+      if (flash > 0) { ctx.fillStyle = 'rgba(255,240,200,' + flash * 0.6 * L.fx() + ')'; ctx.fillRect(0, 0, cv.w, cv.h); }
+      drawHud();
+      const fz = Math.round(Math.min(48, cv.w * 0.12));
+      if (phase === 'count' && st) {
+        if (banner && cd > CD_NUM) {
+          const t = banner.w, mine = me() >= 0 && me() % 2 === t;
+          const lines = [{ t: banner.ng ? (st.ph === 'done' ? '' : (st.gn - 1) + '게임 끝!') : (mine ? '득점!' : teamName(t) + ' 득점'), f: fz * 0.7 + 'px "Black Han Sans", sans-serif', y: -fz * 0.3, c: P(t).color },
+            { t: (WHY[banner.why] || '') + (banner.rl > 3 ? ' · 랠리 ' + banner.rl : ''), f: '600 14px "IBM Plex Sans KR", sans-serif', y: fz * 0.35 }];
+          centerText(lines);
+        } else {
+          const sv = W.srv, mine = sv === meH();
+          centerText([{ t: mine ? '내 서브' : name(sv) + ' 서브', f: fz * 0.6 + 'px "Black Han Sans", sans-serif', y: 0, c: P(sv).color }]);
+        }
+      }
+      // hint
+      const s = meH();
+      if (s >= 0 && phase === 'play') {
+        let t = null;
+        if (W.ph === 'wait' && W.srv === s) t = '스윙 = 하이 서브 · ▶+스윙 = 숏 서브';
+        else if (W.ph === 'wait' && W.rcv === s) t = '받을 차례! 셔틀이 오면 스윙';
+        else if (hintT > 0 && W.ph === 'fly') t = '셔틀이 닿기 직전에 스윙 · 높을 때 ▶+스윙 = 스매시';
+        if (t) {
+          ctx.font = '600 12px "IBM Plex Sans KR", system-ui, sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+          const tw = Math.min(cv.w - 16, ctx.measureText(t).width + 20), y = lay.top + 44;
+          ctx.fillStyle = 'rgba(0,0,0,.5)'; rr(ctx, cv.w / 2 - tw / 2, y - 11, tw, 22, 11); ctx.fill();
+          ctx.fillStyle = '#f2e9d8'; ctx.fillText(t, cv.w / 2, y);
+        }
+      }
+      // swing button label (shot preview)
+      labT -= rdt;
+      if (labT <= 0) { labT = 0.08; const l = predictLabel(); if (!l) bS.classList.remove('go'); if (l !== labS) { labS = l; swLab.textContent = l; } }
+    }
+
+    const stopLoop = U.loop((rdt, now) => {
+      const n = Math.min(12, Math.max(1, Math.ceil(rdt * SPD() * 30)));
+      try { for (let i = 0; i < n; i++) frame(rdt / n, now); } catch (e) { console.error(e); }
+      try { draw(rdt); } catch (e) { console.error(e); }
+    });
+    cv.onresize = layout;
+    layout();
+    // 효과음 · 도트 그림 · pixelfx 불러오기(못 불러와도 게임은 그대로 — 합성음 · 코드 그림 · 효과 없음)
+    sndLoad(); pxaLoad();
+    const wake = () => { sndAC(); sndWake(); };
+    root.addEventListener('pointerdown', wake, true); window.addEventListener('keydown', wake, true);
+    pfxReady().then(() => { if (!gone && window.PixelFX) pfx = window.PixelFX.layer(root, { px: PXS.D / (cv.dpr || 1), z: 4, light: 0.5, max: 8 }); }).catch(() => {});
+
+    return {
+      update(next) {
+        if (!next) return;
+        st = next;
+        const f = myTeam() === 1;
+        if (f !== flip) layout(); else placeButtons();
+        const k = curKey();
+        if (k !== key) { key = k; startPoint(next); }
+        if (next.ph === 'done') { phase = 'done'; if (W) W.ph = 'dead'; }
+      },
+      destroy() {
+        gone = true;
+        stopLoop();
+        root.removeEventListener('pointerdown', wake, true); window.removeEventListener('keydown', wake, true);
+        if (pfx) { try { pfx.destroy(); } catch (e) {} pfx = null; }
+        sndStop();
+        if (offIn) offIn();
+        pad.remove(); css.remove();
+        cv.destroy();
+      },
+      _dbg: () => ({ W, phase, st, flip, lay, snd: sndN, px: PXA.ok, D: PXS.D, pfx: !!pfx, kind: pv.map((v) => v.kind), bd: bDraw }),
+    };
+  }
+
+  function rr(c, x, y, w, h, r) { c.beginPath(); if (c.roundRect) c.roundRect(x, y, w, h, r); else c.rect(x, y, w, h); }
+  function hexA(hex, a) {
+    const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || ''));
+    if (!m) return 'rgba(220,220,220,' + a + ')';
+    const n = parseInt(m[1], 16);
+    return 'rgba(' + (n >> 16) + ',' + ((n >> 8) & 255) + ',' + (n & 255) + ',' + a + ')';
+  }
+
+  L.register({
+    id: 'badminton', name: '배드민턴', tag: '실시간 대결', cat: '스포츠',
+    blurb: '옆에서 보는 배드민턴! 셔틀이 오는 순간에 맞춰 스윙하고, 높이와 방향으로 클리어·드롭·스매시를 골라요. 단식·복식, 21점 랠리 점수제.',
+    tint: '#2a5f4a',
+    icon: '<path d="M14 44L30 28" stroke="currentColor" stroke-width="4" stroke-linecap="round"/><ellipse cx="36" cy="20" rx="10" ry="13" transform="rotate(45 36 20)" fill="none" stroke="currentColor" stroke-width="3"/><path d="M30 14l12 12M33 11l9 9M28 18l10 10" stroke="currentColor" stroke-width="1.5" opacity=".7"/><path d="M12 12l8 2-2 8z" fill="currentColor"/><circle cx="11" cy="11" r="3" fill="currentColor"/>',
+    minPlayers: 2, maxPlayers: 4, defaultPlayers: 2, hidden: false, realtime: true, aiDelay: 0,
+    maxPlayersIf: (o) => (o && o.fmt === 'd' ? 4 : 2),
+    options: [
+      { id: 'fmt', label: '경기', tip: '혼자 치기 또는 2:2 팀.', choices: [{ v: 's', label: '단식', tip: '1:1 (2명).' }, { v: 'd', label: '복식 2:2', tip: '2:2 복식 (4자리, 빈자리는 AI).' }], def: 's' },
+      { id: 'to', label: '점수', choices: [{ v: 11, label: '11점' }, { v: 21, label: '21점' }], def: 21 },
+      { id: 'bo', label: '게임 수', tip: '몇 게임을 할지.', choices: [{ v: 1, label: '1게임' }, { v: 3, label: '3게임 중 2승' }], def: 1 },
+    ],
+    controls: [
+      { id: 'left', label: '왼쪽', keys: ['ArrowLeft', 'KeyA'], pad: ['left', 'lx-'] },
+      { id: 'right', label: '오른쪽', keys: ['ArrowRight', 'KeyD'], pad: ['right', 'lx+'] },
+      { id: 'jump', label: '점프', keys: ['ArrowUp', 'KeyW'], pad: ['b', 'up'] },
+      { id: 'swing', label: '스윙 (서브)', keys: ['Space', 'KeyJ'], pad: ['a', 'rt'] },
+    ],
+    quick: [
+      '셔틀콕을 쳐서 네트 너머 상대 코트 바닥에 떨어뜨리면 1점이에요.',
+      '◀ ▶로 움직이고, 셔틀이 라켓에 닿기 직전에 「스윙」! ▶(네트 쪽)를 누르며 치면 스매시·헤어핀.',
+      '21점(또는 11점)을 먼저 따면 이겨요. 20:20부터는 2점 차, 30점이면 바로 승리.',
+    ],
+    rules: [
+      { h: '목표', p: [
+        '옆에서 보는 배드민턴이에요. 내 편은 항상 화면 왼쪽, 상대는 오른쪽이에요.',
+        '셔틀콕(깃털 공)을 쳐서 네트를 넘기고, 상대 코트 바닥에 떨어뜨리면 내 점수예요.',
+        '셔틀은 처음엔 아주 빠르지만 금방 느려지고 뚝 떨어져요. 떨어질 곳을 미리 보고 움직여요.',
+        '폰을 세로로 들면 선수가 크게 보이고 화면이 셔틀을 따라 움직여요. 맨 위 띠에 코트 전체(선수 · 셔틀 점)가 보이고, 셔틀이 화면 밖이면 가장자리에 화살표가 떠요.',
+      ] },
+      { h: '조작', p: [
+        '◀ ▶: 움직이기. 점프: 높은 셔틀을 칠 때(점프해서 치는 스매시는 더 빨라요).',
+        '스윙: 셔틀이 라켓에 닿기 직전에 눌러요. 내가 친 공은 「정확!」「빠름」「늦음」이 떠요. 정확할수록 셔틀이 빠르고 노린 곳으로 가고, 많이 빠르거나 늦으면 힘이 빠지고 빗나가요.',
+        '스윙 버튼 아래에 지금 치면 나갈 기술이 미리 보여요. 버튼이 빛나면 지금이 칠 때예요.',
+        'PC: ←→(A·D) 움직이기, ↑(W) 점프, 스페이스(J) 스윙. 게임패드는 왼스틱·Ⓐ·Ⓑ. 「⌨ 조작 설정」에서 바꿀 수 있어요.',
+      ] },
+      { h: '기술 고르기', p: [
+        '머리 위 높은 셔틀: 그냥 스윙 = 클리어(높고 깊게) · ▶(네트 쪽)+스윙 = 스매시(아주 빠르게 내리꽂기) · ◀+스윙 = 드롭(네트 앞에 살짝).',
+        '가슴 높이: 그냥 = 클리어 · ▶ = 드라이브(낮고 빠르게) · ◀ = 드롭.',
+        '낮은 셔틀: 그냥이나 ◀ = 리프트(높이 띄워 뒤로) · ▶ = 헤어핀(네트 바로 너머로 톡).',
+      ] },
+      { h: '서브', p: [
+        '서브는 허리 아래에서 올려 쳐요. 그냥 스윙 = 하이 서브(높고 깊게), ▶+스윙 = 숏 서브(네트 앞 짧게).',
+        '서브는 대각선 쪽 상대 서비스 구역에 떨어져야 해요: 네트에서 1.98m 앞 선보다 멀고, 단식은 끝선, 복식은 뒤쪽 서비스 선(끝선 0.76m 안쪽)보다 가까이.',
+        '내 점수가 짝수면 오른쪽, 홀수면 왼쪽 코트에서 서브해요. 위쪽 작은 코트 그림이 서브 방향을 보여 줘요.',
+        '서브는 정해진 받는 사람만 받을 수 있어요.',
+      ] },
+      { h: '점수 · 승리', p: [
+        '랠리 점수제: 누가 서브했든 랠리를 이긴 쪽이 1점을 얻고 다음 서브를 해요.',
+        '이럴 때 상대 점수: 셔틀이 네트에 걸림 · 내 코트에 떨어짐 · 코트 끝선 밖으로 나감 · 서브가 서비스 구역 밖 · 내 코트에 떨어질 때까지 못 받음.',
+        '21점 경기: 21점 먼저. 20:20이면 2점 차가 날 때까지, 단 30점에 먼저 닿으면 바로 승리. (11점 경기는 10:10부터 2점 차, 15점이면 승리.)',
+        '「3게임 중 2승」이면 두 게임을 먼저 이긴 쪽이 승리. 게임을 이긴 쪽이 다음 게임 첫 서브를 해요.',
+        '한 편이 연달아 두 번 칠 수는 없어요(복식에서 짝과 번갈아 쳐도 안 돼요).',
+      ] },
+      { h: '복식', p: [
+        '2:2로 해요. 서브한 편이 이기면 같은 사람이 코트를 바꿔 계속 서브, 받는 편이 이기면 그 편이 서브를 가져가요.',
+        '서브는 대각선 상대 서비스 구역으로: 복식은 네트 쪽 선(1.98m)보다 멀고 뒤쪽 복식 서비스 선(끝선 0.76m 안쪽)보다 가까이. 랠리 중에는 끝선까지 모두 인이에요.',
+        '서브하는 편의 점수가 짝수면 오른쪽, 홀수면 왼쪽 코트 사람이 서브하고, 대각선에 선 사람만 받을 수 있어요. 받는 편은 득점해도 자리를 바꾸지 않아요.',
+        '서브 다음부터 셔틀은 편 안에서 누구나 받을 수 있어요. AI 짝은 공격할 땐 앞·뒤로, 수비할 땐 좌·우로 나란히 서고 서로 부딪히지 않게 비켜요.',
+        '친구와 하려면 온라인·LAN 방에서 4명(빈자리는 AI)으로, 한 폰에 한 명씩.',
+      ] },
+      { h: '예시', p: [
+        '상대가 높게 올려 준 셔틀이 머리 위로 내려와요 → 점프하면서 ▶를 누른 채 스윙 → 「스매시!」 → 상대가 못 받아 바닥에 떨어지면 내 점수.',
+      ] },
+      { h: '만든 것', p: [
+        '선수 도트: PixelLab · 타격 불꽃 · 득점 효과: pixelfx(MIT, Patch · Hugo Duprez) · 효과음: ElevenLabs로 만듦.',
+      ] },
+      { h: '함께 하기 · AI', p: [
+        '한 폰에는 한 명만: 혼자 하면 나머지는 AI예요. 친구와는 온라인·LAN 방에서 각자 자기 폰으로 해요.',
+        'AI 난이도는 자리마다 쉬움·보통·어려움으로 고를 수 있어요(발 빠르기, 반응, 스윙 타이밍, 점프 스매시, 상대 자리를 읽고 빈 곳으로 보내는 솜씨가 달라요).',
+        'AI마다 성향이 조금씩 달라요: 공격을 좋아하는 AI, 네트 앞 플레이를 좋아하는 AI, 길게 넘기는 AI가 있어요. 밖으로 나갈 셔틀은 잘하는 AI일수록 그냥 보내요.',
+      ] },
+    ],
+    init,
+    actor: () => null,
+    apply() { throw new Error('realtime game: no turn actions'); },
+    ai: () => null,
+    result, mount,
+    _t: { point, receiver, init, newWorld, simulate, aiThink, serve, startSwing, makeShot, shotType, stepB, judge, DIFF, SI },
+  });
+})();
