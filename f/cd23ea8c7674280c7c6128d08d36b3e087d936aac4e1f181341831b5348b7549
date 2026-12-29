@@ -1,0 +1,1258 @@
+/* 여관 주인 (tavern) — 중세 가도의 여관을 1~4명이 함께 꾸려 가는 3D 경영 협동.
+   체계만 참고(여관 경영 시뮬레이션 장르: 양조 · 요리 · 저녁 영업 · 객실 · 꾸미기). 이름 · 그림 · 글은 모두 독자.
+
+   파일 구성 (설계: docs/TAVERN_R2.md)
+   - 이 파일: 자료(재료 · 술 · 요리 · 작물 · 손님 · 단골 · 의뢰 · 꾸미기 · 방 · 확장 · 일꾼 · 사건 · 계절) · 판 상태 · 홀 배치(격자 · 길 검사)
+     · 아침/밤 관리 행동(mg) · 하루 넘기기 · 관리 AI(계획) · 결과 · 규칙 · 도감 · 표지 · L.register — 와 가벼운 입구 화면(3D 파일 불러오기).
+   - assets/tavern/sim.js: 저녁 영업 세계(순수 로직 — 손님 · 따르기 · 화덕 · 난로 · 흥 · 영업 중의 일 · 설거지 · 소란 · 일꾼 · 봇 직원 AI · 네트워크 묶기).
+   - assets/tavern/gfx.js · models.js · actors.js · world.js · ui.js · view.js: 화면. 로직과의 약속은 docs/TAVERN_R2_API.md.
+   균형 시험: node tools/tavern/bal.js
+   온라인: 판 상태(아침 · 밤 관리, 하루 결산)는 호스트가 api.setState. 손님 기기의 관리 요청과 영업 중 「쓰기」는 publish로 호스트에 보내고,
+   영업 세계는 호스트가 돌려 hostSend(12Hz)로 나눔. 자기 캐릭터 이동은 각 기기가 먼저 그림(예측). */
+(function () {
+  'use strict';
+  const G = typeof window !== 'undefined' ? window : globalThis;
+  const L = G.Lounge;
+  const ID = 'tavern';
+  const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+  function prng(seed) {
+    let a = seed >>> 0;
+    return () => { a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+  }
+  const pickW = (R, obj) => { let s = 0; for (const k in obj) s += Math.max(0, obj[k]); let x = R() * s; for (const k in obj) { x -= Math.max(0, obj[k]); if (x <= 0) return k; } return Object.keys(obj)[0]; };
+
+  /* ======================= 자료 ======================= */
+  /* 글 문체: 여관 장부 · 가도의 게시문처럼 짧고 절제된 명사형(느낌표 · 감탄사 · 의성어 · 귀여운 말투 없음). 규칙은 합니다체. */
+  const SEASONS = [
+    { id: 'spring', nm: '봄', g: 1.0, grow: 1.0, room: 1.0, d: '씨 뿌리기 좋은 때. 순례자가 길에 오름.' },
+    { id: 'summer', nm: '여름', g: 1.15, grow: 1.35, room: 0.9, d: '작물이 빨리 자람. 목마른 길손이 늘어 술이 잘 나감.' },
+    { id: 'autumn', nm: '가을', g: 1.2, grow: 0.8, room: 1.1, d: '거둘 때. 사과 · 보리 값이 내리고 사냥꾼 · 상단이 늘어남.' },
+    { id: 'winter', nm: '겨울', g: 0.75, grow: 0, room: 1.6, d: '밭일 불가. 손님은 줄지만 묵어 가는 사람이 많음. 국물 · 벌꿀술을 찾음.' },
+  ];
+  const ING = {
+    barley: { nm: '보리', p: 2, sm: [1, 1, 0.7, 1.2] },
+    malt: { nm: '맥아', p: 7, sm: [1, 1, 0.85, 1.1] },
+    hops: { nm: '홉', p: 3, sm: [1.1, 1, 0.8, 1.3] },
+    honey: { nm: '꿀', p: 6, sm: [1, 0.85, 1, 1.25] },
+    apple: { nm: '사과', p: 2, sm: [1.4, 1.2, 0.6, 1.3] },
+    potato: { nm: '감자', p: 1, sm: [1.2, 1, 0.8, 1.2] },
+    onion: { nm: '양파', p: 1, sm: [1, 0.9, 0.9, 1.3] },
+    meat: { nm: '돼지고기', p: 5, sm: [1, 1.1, 0.9, 1.1] },
+    fish: { nm: '민물고기', p: 4, sm: [1, 0.8, 1, 1.3] },
+    flour: { nm: '밀가루', p: 2, sm: [1, 1, 0.9, 1.1] },
+    cheese: { nm: '치즈', p: 4, sm: [1, 1, 1, 1] },
+    herb: { nm: '약초', p: 2, sm: [1, 0.8, 1, 1.4] },
+    wood: { nm: '장작', p: 2, sm: [1, 0.8, 1, 1.4], fuel: 1 },
+    // 희귀 재료: 의뢰로만 얻음. 처음 얻을 때 특선 조리법이 열림
+    venison: { nm: '뿔사슴 고기', p: 14, sm: [1, 1, 1, 1], rare: 1 },
+    cavemush: { nm: '동굴 버섯', p: 10, sm: [1, 1, 1, 1], rare: 1 },
+    eel: { nm: '늪 장어', p: 12, sm: [1, 1, 1, 1], rare: 1 },
+    frostberry: { nm: '서리 열매', p: 12, sm: [1, 1, 1, 1], rare: 1 },
+    emberspice: { nm: '불씨 향신료', p: 14, sm: [1, 1, 1, 1], rare: 1 },
+  };
+  const ING_IDS = Object.keys(ING).filter((k) => !ING[k].rare), RARE_IDS = Object.keys(ING).filter((k) => ING[k].rare);
+  /* 술: need 재료, days 발효 일수, sv 한 통 잔 수, p 한 잔 값, rep 필요 명성 단계 */
+  const DRINK = [
+    { id: 'ale', nm: '에일', need: { malt: 3, hops: 1 }, days: 2, sv: 12, p: 6, rep: 1, col: '#c98a2e', d: '맥아와 홉으로 빚은 호박색 맥주. 누구나 찾는 기본 술.' },
+    { id: 'cider', nm: '사과주', need: { apple: 5 }, days: 2, sv: 12, p: 6, rep: 1, col: '#d8b552', d: '사과즙을 통에서 삭힌 술. 가볍고 시원함. 여름에 잘 나감.' },
+    { id: 'stout', nm: '흑맥주', need: { malt: 4, hops: 1 }, days: 3, sv: 12, p: 9, rep: 2, col: '#3b2417', d: '볶은 맥아로 빚은 검은 맥주. 용병 · 사냥꾼이 즐김.' },
+    { id: 'mead', nm: '벌꿀술', need: { honey: 3, herb: 1 }, days: 4, sv: 12, p: 12, rep: 3, col: '#e2b23e', d: '꿀물을 오래 삭힌 술. 겨울 · 수사 · 기사가 찾음.' },
+    { id: 'herbal', nm: '약초술', need: { malt: 2, herb: 3, honey: 1 }, days: 5, sv: 10, p: 15, rep: 4, col: '#6f7d31', d: '약초를 우려 빚은 쌉쌀한 술. 학자 · 사절이 즐김. 비쌈.' },
+    // 특선: 희귀 재료(sp)를 처음 얻으면 열림. 바탕 품질 3
+    { id: 'frostwine', nm: '서리 열매술', need: { frostberry: 2, honey: 2 }, days: 2, sv: 10, p: 19, rep: 1, sp: 'frostberry', col: '#8fb4c8', d: '첫서리 맞은 열매로 빚은 맑은 술. 혀끝이 서늘함.' },
+    { id: 'emberwine', nm: '불씨 증류주', need: { emberspice: 2, malt: 3 }, days: 3, sv: 10, p: 23, rep: 1, sp: 'emberspice', col: '#a8432a', d: '붉은 향신료를 넣어 내린 독한 술. 작은 잔으로 냄.' },
+  ];
+  /* 요리: n 한 번 밑준비로 나오는 몫, st 내는 곳(솥 pot · 찬장 board · 화덕 oven), ck 화덕 굽는 시간(초) */
+  const DISH = [
+    { id: 'stew', nm: '감자 스튜', need: { potato: 3, onion: 1, meat: 1 }, n: 8, p: 7, st: 'pot', ck: 0, rep: 1, col: '#a5652f', d: '솥에서 바로 퍼 담는 든든한 국물. 농사꾼 · 용병이 찾음.' },
+    { id: 'bread', nm: '빵과 치즈', need: { flour: 2, cheese: 1 }, n: 6, p: 5, st: 'board', ck: 0, rep: 1, col: '#d9b46a', d: '찬장 도마에서 썰어 내는 가벼운 한 접시. 순례자 · 행상인.' },
+    { id: 'soup', nm: '양파 수프', need: { onion: 3, herb: 1, flour: 1 }, n: 8, p: 6, st: 'pot', ck: 0, rep: 2, col: '#c8923f', d: '약초를 넣고 오래 끓인 수프. 값싸고 수사 · 순례자가 즐김.' },
+    { id: 'fish', nm: '구운 생선', need: { fish: 3, herb: 1 }, n: 6, p: 10, st: 'oven', ck: 5, rep: 2, col: '#b9a07a', d: '화덕에 5초 구워 냄. 사냥꾼 · 행상인 · 학자.' },
+    { id: 'pie', nm: '고기 파이', need: { flour: 2, meat: 2, onion: 1 }, n: 6, p: 12, st: 'oven', ck: 6, rep: 3, col: '#b4743a', d: '화덕에 6초 구워 냄. 상단 호위 · 용병 · 기사.' },
+    { id: 'tart', nm: '사과 타르트', need: { flour: 1, apple: 3, honey: 1 }, n: 6, p: 9, st: 'board', ck: 0, rep: 3, col: '#d79a4a', d: '찬장에서 잘라 내는 단 과자. 학자 · 사절.' },
+    { id: 'roast', nm: '꿀 바른 구이', need: { meat: 4, honey: 1, herb: 1 }, n: 6, p: 16, st: 'oven', ck: 7, rep: 4, col: '#8e4a24', d: '화덕에 7초 구워 냄. 가장 비싼 요리. 기사 · 사냥꾼 · 사절.' },
+    { id: 'venroast', nm: '뿔사슴 구이', need: { venison: 2, herb: 1, onion: 1 }, n: 6, p: 21, st: 'oven', ck: 7, rep: 1, sp: 'venison', col: '#7a3322', d: '화덕에 7초 구워 냄. 결이 굵고 향이 짙음.' },
+    { id: 'mushstew', nm: '버섯 크림 스튜', need: { cavemush: 2, potato: 2, cheese: 1 }, n: 8, p: 14, st: 'pot', ck: 0, rep: 1, sp: 'cavemush', col: '#cdb48c', d: '동굴 버섯을 넣은 흰 국물. 솥에서 바로 담음.' },
+    { id: 'eelsmoke', nm: '장어 훈제구이', need: { eel: 2, herb: 1, honey: 1 }, n: 6, p: 18, st: 'oven', ck: 6, rep: 1, sp: 'eel', col: '#5a3a24', d: '화덕에 6초 구워 냄. 꿀을 발라 연기에 그을린 장어.' },
+  ];
+  const CROP = [
+    { id: 'barley', nm: '보리', seed: 3, days: 5, y: 8, d: '맥아의 재료. 거둔 뒤 건조대에서 하룻밤 말리면 맥아.' },
+    { id: 'hops', nm: '홉', seed: 4, days: 6, y: 5, d: '에일 · 흑맥주에 들어감.' },
+    { id: 'potato', nm: '감자', seed: 2, days: 4, y: 8, d: '스튜의 바탕.' },
+    { id: 'onion', nm: '양파', seed: 2, days: 3, y: 6, d: '스튜 · 수프 · 파이.' },
+    { id: 'herb', nm: '약초', seed: 2, days: 2, y: 4, d: '수프 · 생선 · 벌꿀술 · 약초술.' },
+  ];
+  /* 손님: pat 기다리는 시간(초), w 씀씀이(팁), dr/fd 좋아하는 술/요리(가중), pd/pf 술/요리를 시킬 확률, row 소란 확률(두 잔째부터),
+     room 묵어 갈 확률, re 한 잔 더 시킬 확률, rep 나타나는 명성 단계, fus 까다로움(품질 · 편안함을 더 봄), look 모습 */
+  const GUEST = [
+    { id: 'farm', nm: '농사꾼', pat: 55, w: 0.8, dr: { ale: 3, cider: 2 }, fd: { stew: 3, bread: 2, soup: 1 }, pd: 0.85, pf: 0.55, row: 0.1, room: 0, re: 0.3, rep: 1, fus: 0, sw: [1, 1, 1.25, 0.8], look: { hat: 'cap', body: '#6d5a3c', cloak: '', skin: 1 }, d: '근처 마을 사람. 값싼 에일과 스튜. 묵지 않음.' },
+    { id: 'merc', nm: '떠돌이 용병', pat: 40, w: 1.0, dr: { ale: 2, stout: 3 }, fd: { stew: 2, roast: 3, pie: 2, fish: 1 }, pd: 1, pf: 0.6, row: 0.4, room: 0.25, re: 0.5, rep: 1, fus: 0, sw: [1, 1.1, 1, 0.9], look: { hat: 'coif', body: '#5b4a42', cloak: '#4a2c24', skin: 2 }, d: '참을성이 짧고 잔을 자주 비움. 두 잔째부터 소란을 피우기도 함.' },
+    { id: 'pilg', nm: '순례자', pat: 75, w: 0.7, dr: { cider: 2, mead: 1, ale: 1 }, fd: { bread: 3, soup: 3, stew: 1 }, pd: 0.5, pf: 0.85, row: 0, room: 0.45, re: 0.1, rep: 1, fus: 0, sw: [1.5, 1.2, 0.8, 0.6], look: { hat: 'hood', body: '#8a8170', cloak: '#6f6656', skin: 0 }, d: '오래 기다려 주고 국물 · 빵을 찾음. 자주 묵어 감.' },
+    { id: 'peddler', nm: '행상인', pat: 55, w: 1.1, dr: { cider: 3, ale: 2 }, fd: { bread: 2, fish: 2, pie: 1, tart: 1 }, pd: 0.8, pf: 0.7, row: 0.07, room: 0.4, re: 0.25, rep: 1, fus: 0, sw: [1, 1.1, 1.1, 0.8], look: { hat: 'brim', body: '#4f5f3a', cloak: '', skin: 1, pack: 1 }, d: '등짐을 진 장사꾼. 사과주를 좋아하고 종종 묵음.' },
+    { id: 'guard', nm: '상단 호위', pat: 45, w: 1.2, dr: { ale: 3, stout: 2 }, fd: { stew: 2, pie: 2, roast: 2 }, pd: 0.95, pf: 0.75, row: 0.2, room: 0.35, re: 0.4, rep: 2, fus: 0, sw: [1, 1.1, 1.2, 0.7], look: { hat: 'helm', body: '#5a4f45', cloak: '#2f3b4f', skin: 2 }, d: '상단을 따라다니는 무장 호위. 잘 먹고 잘 마심.' },
+    { id: 'hunter', nm: '사냥꾼', pat: 50, w: 1.0, dr: { stout: 3, ale: 1 }, fd: { fish: 2, roast: 3, stew: 1 }, pd: 0.9, pf: 0.7, row: 0.12, room: 0.2, re: 0.3, rep: 2, fus: 0, sw: [0.9, 1, 1.4, 1], look: { hat: 'brim', body: '#3f4a2e', cloak: '#5a4428', skin: 1 }, d: '흑맥주와 구이. 가을에 많아짐.' },
+    { id: 'friar', nm: '탁발 수사', pat: 85, w: 0.8, dr: { mead: 3, herbal: 1, cider: 1 }, fd: { soup: 3, bread: 2 }, pd: 0.6, pf: 0.8, row: 0, room: 0.4, re: 0.15, rep: 2, fus: 0, sw: [1.2, 1, 1, 1.2], look: { hat: 'cowl', body: '#5c4632', cloak: '#5c4632', skin: 0 }, d: '참을성이 가장 김. 수프와 벌꿀술.' },
+    { id: 'knight', nm: '편력 기사', pat: 45, w: 1.8, dr: { mead: 2, stout: 2, herbal: 1 }, fd: { roast: 3, pie: 2 }, pd: 0.9, pf: 0.85, row: 0.08, room: 0.6, re: 0.3, rep: 3, fus: 1, sw: [1, 1.2, 1, 0.8], look: { hat: 'helm', body: '#7a6a52', cloak: '#6b1f22', skin: 0 }, d: '씀씀이가 크고 품질을 봄. 구이를 찾고 묵어 감.' },
+    { id: 'scholar', nm: '떠돌이 학자', pat: 70, w: 1.3, dr: { herbal: 2, mead: 2, cider: 1 }, fd: { tart: 2, soup: 2, fish: 1 }, pd: 0.8, pf: 0.7, row: 0, room: 0.5, re: 0.2, rep: 3, fus: 1, sw: [1, 0.9, 1.1, 1.2], look: { hat: 'cap', body: '#2f3550', cloak: '#3b2f4a', skin: 0 }, d: '편안함을 따짐. 약초술과 타르트.' },
+    { id: 'envoy', nm: '영주의 사절', pat: 50, w: 2.6, dr: { herbal: 2, mead: 3 }, fd: { roast: 3, tart: 2 }, pd: 1, pf: 0.9, row: 0, room: 0.8, re: 0.25, rep: 5, fus: 2, sw: [1, 1, 1, 1], look: { hat: 'brim', body: '#4a1f2a', cloak: '#1e2a44', skin: 0, plume: 1 }, d: '명성 5단계부터. 팁이 가장 크지만 품질 · 편안함 · 기다림에 가장 까다로움.' },
+  ];
+  /* 꾸미기: c 편안함, a 분위기, way 놓는 방식(floor 바닥 · wall 벽 · beam 들보 · seat 의자), w×dp 발자국(m), flat 밟고 다님, glow 빛남, at 처음 놓는 자리 */
+  const DECO = [
+    { id: 'rug', nm: '양모 깔개', c: 2, a: 0, p: 25, rep: 1, way: 'floor', w: 2.5, dp: 1.5, flat: 1, at: [1.75, 8.25, 1], d: '난롯가 바닥에 까는 두꺼운 깔개. 밟고 다닐 수 있음.' },
+    { id: 'candle', nm: '철제 촛대', c: 0, a: 2, p: 30, rep: 1, way: 'floor', w: 0.5, dp: 0.5, glow: 1, at: [2.75, 10.25, 0], d: '홀 구석을 밝히는 키 큰 촛대.' },
+    { id: 'herbs', nm: '말린 약초 다발', c: 1, a: 1, p: 15, rep: 1, way: 'beam', at: [0], d: '들보에 거는 향기로운 약초.' },
+    { id: 'ivy', nm: '담쟁이 화분', c: 1, a: 1, p: 20, rep: 1, way: 'floor', w: 0.5, dp: 0.5, at: [17.75, 4.75, 0], d: '벽가에 두는 화분.' },
+    { id: 'map', nm: '가도 지도 액자', c: 0, a: 2, p: 45, rep: 1, way: 'wall', at: [1], d: '길손이 들여다보는 큰 지도.' },
+    { id: 'antler', nm: '사슴뿔 장식', c: 0, a: 3, p: 60, rep: 2, way: 'wall', at: [4], d: '벽에 거는 큰 뿔.' },
+    { id: 'banner', nm: '문장 깃발', c: 0, a: 3, p: 70, rep: 2, way: 'wall', at: [2], d: '영지 문장을 수놓은 깃발.' },
+    { id: 'furs', nm: '털가죽 의자 덮개', c: 3, a: 0, p: 70, rep: 2, way: 'seat', d: '의자마다 덮는 털가죽. 놓을 자리가 따로 들지 않음.' },
+    { id: 'lantern', nm: '색유리 등', c: 1, a: 3, p: 90, rep: 3, way: 'beam', glow: 1, at: [2], d: '들보에 매다는 색유리 등.' },
+    { id: 'settle', nm: '난롯가 긴 의자', c: 4, a: 1, p: 110, rep: 3, way: 'floor', w: 2, dp: 0.5, at: [4, 10.75, 2], d: '등받이 높은 나무 긴 의자.' },
+    { id: 'tapestry', nm: '사냥 태피스트리', c: 1, a: 4, p: 120, rep: 3, way: 'wall', at: [3], d: '벽을 덮는 큰 직물.' },
+    { id: 'chandelier', nm: '철 고리 샹들리에', c: 0, a: 5, p: 160, rep: 4, way: 'beam', glow: 1, at: [1], d: '초를 여럿 꽂는 쇠 고리 등.' },
+    { id: 'stage', nm: '음유시인 단상', c: 1, a: 4, p: 180, rep: 4, way: 'floor', w: 2.5, dp: 1.5, at: [14.25, 10.25, 2], d: '낮은 나무 단. 음유시인의 밤이 더 자주 열림.' },
+    { id: 'armor', nm: '갑옷 장식', c: 0, a: 5, p: 220, rep: 4, way: 'floor', w: 0.5, dp: 0.5, at: [17.75, 5.75, 3], d: '옛 기사의 판금 갑옷 한 벌.' },
+    // 기념품: 단골과 친분 4가 되면 받음(살 수 없음)
+    { id: 'k_lance', nm: '부러진 창날', c: 1, a: 4, p: 0, rep: 1, reg: 'lance', way: 'wall', at: [0], d: '잿빛 창잡이가 벽에 걸어 두라고 맡긴 창끝.' },
+    { id: 'k_lamp', nm: '산길 예배당의 등', c: 3, a: 3, p: 0, rep: 1, reg: 'lamp', way: 'beam', glow: 1, at: [3], d: '꺼지지 않게 지켜 온 놋쇠 등. 이제 들보에 걸림.' },
+    { id: 'k_marsh', nm: '이끼 낀 통발', c: 2, a: 3, p: 0, rep: 2, reg: 'marsh', way: 'floor', w: 0.5, dp: 0.5, at: [6.25, 10.75, 0], d: '늪의 물길을 처음 찾던 해에 쓰던 통발.' },
+    { id: 'k_shield', nm: '금 간 붉은 방패', c: 1, a: 5, p: 0, rep: 2, reg: 'shield', way: 'wall', at: [2], d: '한가운데가 갈라진 방패. 다시 들 일이 없다고 함.' },
+    { id: 'k_bow', nm: '밤 사냥 활', c: 1, a: 4, p: 0, rep: 2, reg: 'night', way: 'wall', at: [3], d: '검은 주목으로 깎은 활. 시위는 풀어 둠.' },
+    { id: 'k_lute', nm: '줄 하나 없는 현악기', c: 2, a: 5, p: 0, rep: 2, reg: 'bard', way: 'floor', w: 0.5, dp: 0.5, at: [15.25, 8.75, 0], d: '받침에 세워 둔 악기. 줄 하나는 비워 둔 채.' },
+    { id: 'k_orb', nm: '탑의 등불 돌', c: 2, a: 5, p: 0, rep: 3, reg: 'mage', way: 'floor', w: 0.5, dp: 0.5, glow: 1, at: [10.75, 10.25, 0], d: '무너진 탑에서 꺼낸 돌. 밤이면 희미하게 빛남.' },
+    { id: 'k_chest', nm: '봉인된 궤', c: 1, a: 6, p: 0, rep: 3, reg: 'robber', way: 'floor', w: 1, dp: 0.5, at: [7.5, 10.75, 2], d: '열지 않는 것이 조건인 궤. 무게만 전해짐.' },
+  ];
+  /* 객실: 방 칸마다 종류. cap 사람 수, p 한 사람 값, cost 바꾸는 값 */
+  const ROOM = [
+    { id: 'dorm', nm: '합숙방', cap: 3, p: 5, cost: 20, rep: 1, d: '짚자리 셋. 순례자 · 용병 · 사냥꾼 · 수사가 찾음.' },
+    { id: 'twin', nm: '두 사람 방', cap: 2, p: 14, cost: 50, rep: 1, d: '침대 둘과 작은 탁자. 행상인 · 호위 · 학자가 찾음.' },
+    { id: 'single', nm: '독실', cap: 1, p: 34, cost: 90, rep: 3, d: '깃털 침대와 자물쇠. 기사 · 사절이 찾음.' },
+  ];
+  const RMW = { farm: '', merc: 'dorm', pilg: 'dorm', peddler: 'twin', guard: 'twin', hunter: 'dorm', friar: 'dorm', knight: 'single', scholar: 'twin', envoy: 'single' };
+  GUEST.forEach((g) => { g.rm = RMW[g.id]; });
+  /* 확장 · 시설: lv 단계별 값 · 필요 명성 */
+  const UPG = [
+    { id: 'hall', nm: '홀 넓히기', lv: [{ p: 120, rep: 2, d: '창고를 비워 식탁 2개(자리 7) 추가' }, { p: 260, rep: 4, d: '식탁 1개 + 바 의자 4개 추가' }] },
+    { id: 'room', nm: '객실 한 칸 열기', lv: [{ p: 60, rep: 1 }, { p: 110, rep: 2 }, { p: 170, rep: 3 }], d: '방 +1 (1 → 최대 4). 처음에는 합숙방, 종류는 객실 창에서 바꿈' },
+    { id: 'cask', nm: '발효통 들이기', lv: [{ p: 60, rep: 1 }, { p: 90, rep: 2 }, { p: 130, rep: 3 }], d: '발효통 +1 (3 → 최대 6)' },
+    { id: 'tray', nm: '나무 쟁반', lv: [{ p: 50, rep: 1 }], d: '한 번에 드는 개수 2 → 3' },
+    { id: 'ware', nm: '잔과 접시', lv: [{ p: 40, rep: 1 }, { p: 60, rep: 2 }], d: '잔 +6 · 접시 +4' },
+    { id: 'plots', nm: '텃밭 이랑', lv: [{ p: 40, rep: 1 }, { p: 80, rep: 3 }], d: '밭 4 → 6 → 8' },
+    { id: 'kiln', nm: '맥아 건조대 늘리기', lv: [{ p: 50, rep: 2 }], d: '하룻밤에 말리는 보리 8 → 16' },
+    { id: 'oven', nm: '화덕 넓히기', lv: [{ p: 90, rep: 2 }], d: '화덕 자리 2 → 3' },
+    { id: 'kettle', nm: '구리 양조솥', lv: [{ p: 150, rep: 3 }], d: '새로 빚는 술 품질 +1' },
+  ];
+  const STAFF = [
+    { id: 'scullion', nm: '설거지꾼', wage: 5, rep: 1, d: '설거지통 옆에 서서 쌓인 잔 · 접시를 씻음.' },
+    { id: 'hand', nm: '잡일꾼', wage: 7, rep: 1, d: '빈 식탁을 치워 설거지통으로 나르고 쏟은 술을 닦음.' },
+    { id: 'cookhand', nm: '견습 요리사', wage: 8, rep: 2, d: '주문이 들어온 구이 · 생선 · 파이를 화덕에 올림(꺼내 나르는 일은 하지 않음).' },
+    { id: 'bouncer', nm: '문지기', wage: 9, rep: 2, d: '문가에 서 있다가 소란 피우는 손님을 달래거나 내보냄.' },
+  ];
+  /* 사건(다음 날): g 손님 배수, mix 손님 종류 가중, room 묵는 손님 배수, row 소란 배수, price 장터 값 배수, fee 비용 */
+  const EVENT = [
+    { id: 'bard', nm: '음유시인의 밤', w: [1, 1, 1, 1], g: 1.3, amb: 4, fee: 15, d: '음유시인이 난롯가에서 노래함. 손님 증가 · 분위기 +4 · 사례 15.' },
+    { id: 'harvest', nm: '수확 축제', w: [0, 0, 3, 0], g: 1.5, re: 1.4, d: '마을 축제. 손님이 크게 늘고 잔을 자주 비움.' },
+    { id: 'market', nm: '장날', w: [1, 1, 1, 1], price: 0.75, d: '장터 값 25% 내림.' },
+    { id: 'tax', nm: '세금 징수관', w: [1, 1, 1, 1.2], tax: 0.12, d: '아침에 은화의 12%(최소 10)를 세금으로 냄.' },
+    { id: 'merc', nm: '용병단 도착', w: [1, 1.2, 1, 0.8], mix: { merc: 3, guard: 1 }, row: 1.6, g: 1.15, d: '용병이 몰려옴. 술이 잘 나가지만 소란이 잦음.' },
+    { id: 'plague', nm: '역병 소문', w: [0.6, 1, 0.6, 1], g: 0.6, room: 0.5, mix: { friar: 2, pilg: 1 }, d: '길손이 줄고 묵어 가는 사람도 줄어듦.' },
+    { id: 'caravan', nm: '상단 도착', w: [1, 1, 1.3, 0.6], g: 1.2, room: 1.6, mix: { guard: 2, peddler: 2 }, d: '상단이 묵어 감. 호위 · 행상인 증가 · 객실 수요 증가.' },
+    { id: 'pilgrims', nm: '순례 행렬', w: [2, 1, 0.5, 0], g: 1.3, mix: { pilg: 4, friar: 1 }, d: '순례자 무리. 술보다 국물 · 빵을 찾음.' },
+    { id: 'frost', nm: '때 아닌 서리', w: [0.5, 0, 1, 1], frost: 1, d: '밤사이 서리. 자라던 작물 하나가 상함.' },
+    { id: 'storm', nm: '폭풍우', w: [0.8, 1.5, 1, 0.5], g: 0.75, room: 2, d: '비바람에 손님은 줄지만 대부분 묵어 감.' },
+    { id: 'hunt', nm: '사냥 대회', w: [0, 0.6, 2, 0.6], mix: { hunter: 4 }, meat: 0.7, d: '사냥꾼 증가 · 돼지고기 값 30% 내림.' },
+    { id: 'envoy', nm: '영주의 사절단', w: [1, 1, 1, 1], minRep: 4, mix: { envoy: 2, knight: 2 }, g: 1.1, d: '사절과 기사가 들름. 까다롭지만 팁이 큼.' },
+  ];
+  const LEVELS = [
+    { nm: '길가 주막', xp: 0 },
+    { nm: '마을 여관', xp: 90 },
+    { nm: '가도의 여관', xp: 340 },
+    { nm: '이름난 여관', xp: 1090 },
+    { nm: '고을의 자랑', xp: 1900 },
+    { nm: '왕도까지 알려진 여관', xp: 2850 },
+  ];
+  const LENS = { d3: { days: 3, goal: 2, nm: '맛보기 3일' }, d7: { days: 7, goal: 3, nm: '한 계절 7일' }, d14: { days: 14, goal: 4, nm: '두 계절 14일' }, d28: { days: 28, goal: 6, nm: '사계절 28일' } };
+  /* ======================= 단골 · 의뢰 ======================= */
+  const SKILL = { fight: '전투', path: '길찾기', heal: '치유', lore: '비밀' };
+  /* 단골: 칭호로만 부름. ty 바탕 손님(참을성 · 씀씀이), dr/fd 좋아하는 술/요리, sk 장기 둘, perk 친분 3 상시 효과, gift 친분 4 기념품, story 친분이 오를 때마다 한 단 */
+  const REG = [
+    { id: 'lance', nm: '잿빛 창잡이', job: '가도 호위 · 용병', ty: 'merc', rep: 1, dr: 'ale', fd: 'stew', sk: ['fight', 'path'], perk: '문가 자리에 창을 세워 둠. 소란 확률 ×0.7', gift: 'k_lance',
+      look: { hat: 'coif', body: '#5c5f63', cloak: '#6e7276', skin: 1, hair: '#8b8f92', prop: 'spear' }, d: '재를 뒤집어쓴 듯한 외투와 긴 창. 문이 보이는 자리에만 앉음.',
+      story: ['에일 한 잔을 비우는 데 한 시간을 씀. 창은 벽에 세우지 않고 무릎 옆에 둠.', '재 빛 외투의 내력을 들음. 불탄 마을을 지나온 뒤로 빨지 않았다고 함. 스튜는 남기지 않았음.', '밤늦게까지 문가를 지켜 주었음. 값을 깎아 주려 했으나 은화를 그대로 두고 감. 그 뒤로 싸움이 줄었음.', '부러진 창날을 맡기고 감. 함께 떠난 여섯 가운데 돌아온 것은 이것뿐이라고 함. 벽에 못을 박아 걸어 둠.'] },
+    { id: 'lamp', nm: '등불지기 사제', job: '산길 예배당지기', ty: 'friar', rep: 1, dr: 'cider', fd: 'bread', sk: ['heal', 'lore'], perk: '난로를 살펴 줌. 난로 불이 25% 느리게 줄어듦', gift: 'k_lamp',
+      look: { hat: 'cowl', body: '#6b5638', cloak: '#8a6b3c', skin: 0, hair: '#4a3826', prop: 'lantern' }, d: '산길 예배당의 등을 지키는 사제. 기름을 사러 내려올 때마다 들름.',
+      story: ['등을 식탁 아래 내려놓고 빵을 뜯음. 불을 끄지 않는 까닭은 묻지 않았음.', '산길에서 길을 잃은 이들이 그 등을 보고 내려온다고 함. 올해는 열한 명이었음.', '난로 앞에 오래 앉아 재를 고르게 폈음. 불은 넣는 것보다 덮는 것이 어렵다고 함. 그날 장작이 하나 남았음.', '예배당 문을 닫았다고 함. 지키던 등은 여관 들보에 걸기로 함. 길에서 보이는 쪽으로 걸어 달라고 했음.'] },
+    { id: 'marsh', nm: '늪지 길잡이', job: '늪지 안내인', ty: 'hunter', rep: 1, dr: 'cider', fd: 'soup', sk: ['path', 'heal'], perk: '아침마다 약초 2 · 민물고기 1을 두고 감', gift: 'k_marsh',
+      look: { hat: 'brim', body: '#4a5638', cloak: '#3a4a3c', skin: 2, hair: '#2e2a20', prop: 'pole' }, d: '장화에 늘 진흙이 묻어 있음. 물길이 바뀌는 날을 알고 있음.',
+      story: ['장대를 문밖에 두고 들어옴. 진흙을 털어도 냄새는 남는다며 구석 자리를 청함.', '안내한 상단이 셋, 돌아 나온 상단도 셋이라고 함. 수프를 두 그릇 비움.', '새벽에 부엌문 앞에 약초와 물고기가 놓여 있었음. 장대 끝 자국이 마당에 남음. 그 뒤로 아침마다 그러함.', '첫해에 쓰던 통발을 가져옴. 물길을 못 찾던 때에 이것으로 끼니를 때웠다고 함. 이제는 여관에 끼니가 있으니 둘 곳을 달라고 했음.'] },
+    { id: 'shield', nm: '붉은 방패', job: '물러난 성벽 수비병', ty: 'guard', rep: 2, dr: 'stout', fd: 'stew', sk: ['fight', 'heal'], perk: '문가를 막아 줌. 값을 안 낸 손님을 문에서 막을 확률 +40%', gift: 'k_shield',
+      look: { hat: 'helm', body: '#6a4038', cloak: '#7c2a24', skin: 1, hair: '#5a4030', prop: 'shield' }, d: '붉게 칠한 방패를 등에 진 수비병. 앉기 전에 창문 수부터 셈.',
+      story: ['방패를 내려놓는 데 시간이 걸림. 왼팔이 다 펴지지 않는 듯함.', '북쪽 성벽에서 아홉 겨울을 났다고 함. 다친 이를 업고 내려온 계단 수를 아직 기억함.', '셈을 치르지 않고 나가던 자를 문에서 돌려세움. 말은 없었음. 그 뒤로 문가 자리를 비워 둠.', '방패 한가운데가 갈라져 있었음. 더 들지 않겠다며 벽을 가리킴. 칠은 다시 하지 않기로 함.'] },
+    { id: 'night', nm: '밤 사냥꾼', job: '숲지기 · 사냥꾼', ty: 'hunter', rep: 2, dr: 'stout', fd: 'fish', sk: ['fight', 'path'], perk: '아침마다 돼지고기 2를 두고 감', gift: 'k_bow',
+      look: { hat: 'hood', body: '#2f3a34', cloak: '#26302c', skin: 0, hair: '#1f1c18', prop: 'bow' }, d: '해가 진 뒤에만 숲에 듦. 새벽에 들어와 저녁에 나감.',
+      story: ['촛불에서 먼 자리를 고름. 눈이 밝은 데 익숙하지 않다고 함.', '숲에서 본 것을 셋까지 말하고 넷째는 말하지 않았음. 잔은 비어 있었음.', '사냥한 것을 마당 갈고리에 걸어 두고 감. 고깃값은 받지 않음. 밤새 여관 둘레를 돌았다고 마부가 전함.', '활시위를 풀어 가져옴. 넷째 이야기는 끝났으니 활도 쉬어야 한다고 함. 무엇이 끝났는지는 적지 않음.'] },
+    { id: 'bard', nm: '떠돌이 현악사', job: '떠돌이 연주자', ty: 'peddler', rep: 2, dr: 'cider', fd: 'soup', sk: ['path', 'lore'], perk: '구석에서 줄을 고름. 흥이 40% 느리게 식음', gift: 'k_lute',
+      look: { hat: 'cap', body: '#4f3b52', cloak: '#6a4a3a', skin: 0, hair: '#6b4a2a', prop: 'lute' }, d: '줄이 하나 모자란 악기를 메고 다님. 청하지 않으면 켜지 않음.',
+      story: ['악기를 품에 안고 들어옴. 줄 하나가 비어 있으나 새 줄을 사지 않음.', '고을마다 같은 노래의 다른 끝을 모은다고 함. 여기서는 끝을 듣지 못했다고 적어 감.', '난롯가에서 줄을 골랐음. 켜지는 않았으나 손님들이 목소리를 낮춤. 그날은 늦게까지 자리가 차 있었음.', '노래의 끝을 찾았다고 함. 켜고 나서 악기를 두고 감. 비어 있는 줄은 그대로 두어 달라고 했음.'] },
+    { id: 'mage', nm: '무너진 탑의 술사', job: '탑을 잃은 학자', ty: 'scholar', rep: 3, dr: 'mead', fd: 'tart', sk: ['heal', 'lore'], perk: '통마다 표식을 남김. 다 익은 술이 두 배 빨리 숙성됨', gift: 'k_orb',
+      look: { hat: 'hood', body: '#2f3550', cloak: '#3f3a5c', skin: 0, hair: '#b8b4aa', prop: 'staff' }, d: '탑이 무너진 까닭을 묻는 이가 많음. 답은 늘 다름.',
+      story: ['소매 끝이 그을려 있음. 벌꿀술 값으로 금화를 냈다가 은화로 바꾸어 감.', '탑은 아래에서부터 무너졌다고 함. 위에 있던 이들은 알아차리지 못했다고 덧붙임.', '술통마다 분필로 작은 표식을 그려 둠. 지우지 말라는 말뿐이었음. 이튿날 술맛이 깊어짐.', '탑에서 꺼낸 돌을 천에 싸 가져옴. 이것만은 무너지지 않았다고 함. 어두운 구석에 두니 밤에 글을 읽을 만함.'] },
+    { id: 'robber', nm: '은퇴한 도굴꾼', job: '골동 감정', ty: 'peddler', rep: 3, dr: 'stout', fd: 'pie', sk: ['fight', 'lore'], perk: '값을 볼 줄 앎. 의뢰로 받는 은화 +25%', gift: 'k_chest',
+      look: { hat: 'brim', body: '#54483a', cloak: '#2e2a26', skin: 2, hair: '#77706a', prop: 'satchel' }, d: '손톱 밑의 흙이 지워지지 않음. 이제는 남이 가져온 것의 값만 봄.',
+      story: ['계단 수와 벽 두께를 눈으로 재는 버릇이 있음. 버릇일 뿐이라고 함.', '무덤에서 가장 값진 것은 늘 문이었다고 함. 문을 연 뒤의 이야기는 흑맥주 두 잔 뒤에 끊김.', '손님이 잡힌 반지를 한눈에 가짜라 함. 그 뒤로 의뢰인들이 셈을 속이지 못함. 몫은 따로 청하지 않았음.', '궤 하나를 맡김. 열지 않는 것이 조건임. 다시 묻을 수도 팔 수도 없어 사람이 많은 곳에 둔다고 했음.'] },
+  ];
+  /* 의뢰: risk 위험 1~5, days 걸리는 날, sk 필요한 장기, money/xp 여관 몫, rare 희귀 재료(rn개). ok/mid/bad 결과 글 */
+  const QUEST = [
+    { id: 'mill', nm: '물방앗간의 불빛', at: '버려진 물방앗간', why: '밤마다 창에 불이 켜진다고 함.', risk: 1, days: 1, sk: ['lore'], money: 18, xp: 5, rare: 'cavemush', rn: 2, rep: 1, ok: '버섯을 기르던 떠돌이였음. 자리를 비우고 버섯을 두고 감.', mid: '불은 꺼졌으나 누구였는지는 알아내지 못함.', bad: '썩은 마루가 꺼짐. 불빛은 그대로임.' },
+    { id: 'letter', nm: '고개 너머 편지', at: '북쪽 고갯길', why: '눈이 오기 전에 전할 편지가 있음.', risk: 1, days: 1, sk: ['path'], money: 22, xp: 5, rare: '', rn: 0, rep: 1, ok: '해 지기 전에 전하고 답장까지 받아 옴.', mid: '편지는 젖었으나 읽을 수는 있었음.', bad: '고갯길이 무너져 돌아섬. 발목을 다침.' },
+    { id: 'eelrun', nm: '장어 오르는 물목', at: '늪 어귀 물목', why: '사흘만 열리는 물목. 그물을 거들 손을 구함.', risk: 1, days: 1, sk: ['path'], money: 14, xp: 4, rare: 'eel', rn: 3, rep: 1, ok: '그물이 찢어지기 직전까지 건져 올림.', mid: '물이 일찍 빠져 절반만 건짐.', bad: '물목에 발이 묶여 밤을 샘. 빈손으로 옴.' },
+    { id: 'fever', nm: '움막 마을의 열병', at: '강 건너 움막 마을', why: '열이 내리지 않는 아이가 셋이라고 함.', risk: 1, days: 1, sk: ['heal'], money: 15, xp: 8, rare: '', rn: 0, rep: 1, ok: '밤새 곁을 지켜 열을 내림. 마을에서 여관 이름을 물어 감.', mid: '둘은 일어남. 하나는 더 지켜보아야 한다고 함.', bad: '약이 모자랐음. 돌본 이도 몸져누움.' },
+    { id: 'berry', nm: '서리 열매 따기', at: '그늘진 골짜기', why: '첫서리 맞은 열매를 찾는 이가 있음.', risk: 2, days: 1, sk: ['path'], money: 20, xp: 7, rare: 'frostberry', rn: 3, rep: 1, ok: '해가 닿기 전에 내려옴. 열매가 아직 단단함.', mid: '돌아오는 길에 반쯤 물러짐.', bad: '얼음 비탈에서 미끄러짐. 자루를 잃음.' },
+    { id: 'stag', nm: '뿔사슴 몰이', at: '서쪽 큰숲', why: '밭을 짓밟는 큰 사슴을 몰아내 달라고 함.', risk: 2, days: 1, sk: ['fight', 'path'], money: 26, xp: 8, rare: 'venison', rn: 3, rep: 1, ok: '숲 안쪽까지 쫓아 한 마리를 잡음. 고기를 나누어 받음.', mid: '무리는 물러났으나 잡은 것은 작았음.', bad: '뿔에 받힘. 사슴은 아직 밭에 있음.' },
+    { id: 'toll', nm: '다리목의 통행세', at: '돌다리', why: '영주가 모르는 통행세를 걷는 무리가 있음.', risk: 2, days: 1, sk: ['fight'], money: 36, xp: 8, rare: '', rn: 0, rep: 1, ok: '무리는 짐을 두고 흩어짐. 다리가 다시 열림.', mid: '그날은 비켜섬. 다시 올 것이라 함.', bad: '수가 많았음. 짐과 신발을 잃고 옴.' },
+    { id: 'well', nm: '마른 우물 바닥', at: '언덕 마을 우물', why: '우물이 마른 뒤로 밑에서 소리가 난다고 함.', risk: 2, days: 1, sk: ['lore', 'path'], money: 28, xp: 8, rare: 'cavemush', rn: 3, rep: 1, ok: '우물 밑에 굴이 이어져 있었음. 물길을 돌려놓음.', mid: '소리는 멎었으나 물은 돌아오지 않음.', bad: '줄이 끊어짐. 끌어 올리는 데 하루가 걸림.' },
+    { id: 'ash', nm: '숯가마의 불씨', at: '숯쟁이 골짜기', why: '꺼지지 않는 가마가 하나 있다고 함.', risk: 2, days: 2, sk: ['lore'], money: 26, xp: 10, rare: 'emberspice', rn: 3, rep: 2, ok: '가마 바닥에서 매운 붉은 가루를 긁어 옴. 불은 스스로 꺼짐.', mid: '가루는 얻었으나 가마는 아직 타고 있음.', bad: '연기를 마시고 쓰러짐. 업혀서 돌아옴.' },
+    { id: 'pilgrim', nm: '늦은 순례자 마중', at: '남쪽 순례길', why: '열흘 늦은 일행을 찾아 달라고 함.', risk: 3, days: 2, sk: ['path', 'heal'], money: 38, xp: 15, rare: '', rn: 0, rep: 2, ok: '갈림길에서 찾음. 다친 이까지 모두 함께 내려옴.', mid: '일부만 찾음. 나머지는 다른 길로 간 듯함.', bad: '같은 길에서 자신들도 길을 잃음.' },
+    { id: 'eelking', nm: '물길을 막은 것', at: '깊은 늪', why: '배가 자꾸 같은 자리에서 멈춘다고 함.', risk: 3, days: 2, sk: ['fight', 'path'], money: 50, xp: 13, rare: 'eel', rn: 5, rep: 2, ok: '사람 몸통만 한 장어였음. 토막 내어 통에 담아 옴.', mid: '물길은 열렸으나 큰 것은 달아남.', bad: '배가 뒤집힘. 젖은 옷으로 이틀을 걸음.' },
+    { id: 'chapel', nm: '종 없는 예배당', at: '무너진 예배당', why: '종이 없는데 종소리가 난다고 함.', risk: 3, days: 1, sk: ['lore', 'heal'], money: 46, xp: 14, rare: '', rn: 0, rep: 2, ok: '벽 속에 묻힌 종을 찾아냄. 소리는 그날로 멎음.', mid: '소리의 자리는 찾았으나 벽은 열지 못함.', bad: '밤새 귀가 멍했음. 이틀은 쉬어야 한다고 함.' },
+    { id: 'caravan', nm: '새벽 상단 호위', at: '동쪽 가도', why: '값나가는 짐이라 드러내 놓고 사람을 구하지 못함.', risk: 3, days: 2, sk: ['fight'], money: 68, xp: 11, rare: '', rn: 0, rep: 2, ok: '짐 하나 잃지 않고 넘김. 몫을 더 얹어 받음.', mid: '습격이 한 번 있었음. 짐 하나를 버리고 지나감.', bad: '짐을 빼앗김. 상단은 다른 사람을 찾기로 함.' },
+    { id: 'icecave', nm: '얼음굴 채집', at: '북벽 얼음굴', why: '여름에도 녹지 않는 굴. 그 안의 열매를 구함.', risk: 3, days: 2, sk: ['path', 'lore'], money: 34, xp: 13, rare: 'frostberry', rn: 5, rep: 2, ok: '굴 끝에서 덤불을 찾음. 얼음째 떼어 옴.', mid: '입구 가까운 것만 거둠.', bad: '굴이 닫히기 전에 빠져나옴. 손이 얼었음.' },
+    { id: 'beast', nm: '안개 숲의 짐승', at: '안개 숲', why: '나무꾼이 셋째 날에도 돌아오지 않음.', risk: 4, days: 2, sk: ['fight', 'heal'], money: 78, xp: 21, rare: 'venison', rn: 5, rep: 3, ok: '나무꾼은 살아 있었음. 짐승은 다시 나오지 않을 것이라 함.', mid: '나무꾼만 데려옴. 짐승은 보지 못함.', bad: '짐승이 먼저 알아차림. 겨우 숲을 벗어남.' },
+    { id: 'vault', nm: '물에 잠긴 지하실', at: '옛 영주의 별장', why: '가뭄으로 물이 빠져 문이 드러남.', risk: 4, days: 2, sk: ['lore', 'fight'], money: 105, xp: 17, rare: 'cavemush', rn: 4, rep: 3, ok: '문서와 은그릇을 건져 옴. 영주가 값을 치름.', mid: '물이 다시 차올라 은그릇 몇 점만 건짐.', bad: '문이 안에서 닫힘. 창으로 빠져나옴.' },
+    { id: 'plague', nm: '격리된 마을', at: '가도 끝 마을', why: '아무도 들어가려 하지 않는 마을에 약을 전함.', risk: 4, days: 3, sk: ['heal', 'path'], money: 60, xp: 28, rare: '', rn: 0, rep: 3, ok: '사흘 만에 문이 열림. 마을 이름으로 감사장이 옴.', mid: '약은 전했으나 마을 문은 아직 닫혀 있음.', bad: '함께 앓아누움. 약은 절반만 전함.' },
+    { id: 'emberpeak', nm: '재 내리는 봉우리', at: '불의 산 중턱', why: '재가 내리는 비탈에서만 나는 향신료를 구함.', risk: 4, days: 3, sk: ['path', 'lore'], money: 56, xp: 20, rare: 'emberspice', rn: 6, rep: 3, ok: '바람이 바뀌기 전에 자루를 채움.', mid: '재가 짙어 반 자루로 돌아섬.', bad: '비탈이 갈라짐. 장화 밑창이 녹아 있었음.' },
+    { id: 'tomb', nm: '이름 지워진 무덤', at: '남쪽 고분', why: '비석의 이름을 읽어 달라는 의뢰. 까닭은 적혀 있지 않음.', risk: 5, days: 2, sk: ['lore', 'fight'], money: 130, xp: 28, rare: 'emberspice', rn: 4, rep: 4, ok: '이름을 읽고 돌아옴. 의뢰인은 말없이 값을 두 배로 냄.', mid: '이름의 앞 글자만 읽음. 약속한 몫의 절반을 받음.', bad: '문턱을 넘지 못함. 무엇을 보았는지 말하지 않음.' },
+    { id: 'keep', nm: '빼앗긴 산성', at: '검은 바위 산성', why: '도적이 겨울을 나기 전에 비워야 함.', risk: 5, days: 3, sk: ['fight', 'path'], money: 150, xp: 34, rare: 'venison', rn: 6, rep: 4, ok: '새벽에 문을 열어 줌. 산성에 다시 깃발이 오름.', mid: '포로만 데리고 나옴. 산성은 아직 남의 것임.', bad: '성벽에서 떨어짐. 살아 돌아온 것이 다행이라 함.' },
+    { id: 'lake', nm: '호수 밑의 불빛', at: '깊은 호수', why: '물 밑에서 불빛이 줄지어 지나간다고 함.', risk: 5, days: 3, sk: ['lore', 'heal'], money: 115, xp: 32, rare: 'frostberry', rn: 6, rep: 4, ok: '불빛의 까닭을 적어 봉한 채 건넴. 읽지 말라고 함.', mid: '불빛이 사라지는 자리까지만 따라감.', bad: '배만 돌아옴. 사람은 이튿날 갈대밭에서 찾음.' },
+  ];
+
+  const byId = (arr) => { const o = {}; arr.forEach((x, i) => { o[x.id] = x; x.i = i; }); return o; };
+  const DR = byId(DRINK), DS = byId(DISH), CR = byId(CROP), GU = byId(GUEST), DC = byId(DECO), UP = byId(UPG), SF = byId(STAFF), EV = byId(EVENT), RG = byId(REG), QS = byId(QUEST), RM = byId(ROOM);
+  const SPEC_OF = {}; DRINK.concat(DISH).forEach((d) => { if (d.sp) SPEC_OF[d.sp] = d.id; });   // 희귀 재료 → 여는 조리법
+
+  /* ======================= 판 상태 ======================= */
+  const copy = (o) => JSON.parse(JSON.stringify(o));
+  const lvOf = (xp) => { let l = 1; for (let i = 0; i < LEVELS.length; i++) if (xp >= LEVELS[i].xp) l = i + 1; return l; };
+  const ssnOf = (st, day) => (st.ssn0 + Math.floor(((day || st.day) - 1) / 7)) % 4;
+  const upLv = (st, id) => (st.up && st.up[id]) || 0;
+  const caskCap = (st) => 3 + upLv(st, 'cask');
+  const plotCap = (st) => 4 + 2 * upLv(st, 'plots');
+  const kilnCap = (st) => 8 + 8 * upLv(st, 'kiln');
+  const ovenCap = (st) => 2 + upLv(st, 'oven');
+  const carryCap = (st) => 2 + upLv(st, 'tray');
+  const bedCap = (st) => (st.rooms || []).reduce((a, k) => a + (RM[k] ? RM[k].cap : 0), 0);
+  const mugCap = (st) => 10 + 6 * upLv(st, 'ware');
+  const plateCap = (st) => 8 + 4 * upLv(st, 'ware');
+  const labMax = (st) => 4 + 2 * st.n + st.staff.length;
+  const placed = (st, id) => st.deco.includes(id) && (DC[id].way === 'seat' || !!(st.pl && st.pl[id]));   // 놓인 꾸미기만 효과
+  function comfort(st) { let c = 0; for (const d of st.deco) if (DC[d] && placed(st, d)) c += DC[d].c; return c; }
+  function ambience(st, evId) { let a = 0; for (const d of st.deco) if (DC[d] && placed(st, d)) a += DC[d].a; const e = EV[evId || st.ev]; if (e && e.amb) a += e.amb; return a; }
+  const roomPrice = (st, kind) => Math.round(RM[kind || 'dorm'].p * (1 + comfort(st) * 0.03));
+  const knows = (st, D) => (D.sp ? (st.rec || []).includes(D.id) : D.rep <= lvOf(st.xp));
+  const unlockedD = (st) => DRINK.filter((d) => knows(st, d));
+  const unlockedF = (st) => DISH.filter((d) => knows(st, d));
+  const menuOf = (st, id) => (st.menu && st.menu[id] != null ? st.menu[id] : 2);
+  const MENU_P = [0, 0.8, 1, 1.25], MENU_NM = ['내지 않음', '싸게', '보통', '비싸게'];
+  const hasPerk = (st, id) => !!(st.reg && st.reg[id] && st.reg[id].f >= 3);
+  function price(st, it) {
+    const b = ING[it]; if (!b) return 99;
+    let p = b.p * b.sm[ssnOf(st)];
+    const e = EV[st.ev];
+    if (e && e.price) p *= e.price;
+    if (e && e.meat && it === 'meat') p *= e.meat;
+    return Math.max(1, Math.round(p));
+  }
+  const cQ = (st, c) => { const D = DR[c.r]; return Math.min(5, c.q + (c.d >= D.days ? Math.min(2, Math.floor((c.d - D.days) / 2)) : 0)); };
+  const cReady = (c) => !!c && c.d >= DR[c.r].days;
+  const QM = [0, 0.8, 1.0, 1.2, 1.4, 1.6];
+  const dishStock = (st, r) => { const a = st.dish[r]; return a ? a[0] + a[1] : 0; };
+  const HEADS = [0.75, 1, 1.2, 1.35];   // 자리 수에 따른 손님 배수
+  const FAMEM = [1.32, 1, 0.84, 0.8];   // 자리 수에 따른 영업 명성 환산 — 혼자여도 넷이어도 목표 단계가 같은 무게가 되게
+  /* 오늘 저녁 예상 손님 수 */
+  function expGuests(st) {
+    const lv = lvOf(st.xp), S = SEASONS[ssnOf(st)], e = EV[st.ev];
+    let g = (6 + 4.5 * lv) * S.g * (e && e.g ? e.g : 1) * Math.min(1.6, 1 + ambience(st) * 0.018) * (HEADS[st.n - 1] || 1);
+    if (st.clean < 50) g *= 0.88;
+    return Math.max(4, Math.round(g));
+  }
+
+  /* ======================= 홀 배치 (0.5m 격자) =======================
+     식탁 · 바닥 꾸미기는 st.tb / st.pl에 자리를 저장. 벽 · 들보 꾸미기는 칸 번호. 길 검사는 문에서 퍼뜨려(4방향) 모든 의자 · 작업대 · 계단에 닿는지 본다. */
+  const CS = 0.5, WX = 18, WZ = 11, GX = 36, GZ = 22;
+  const TABLES = [
+    { x: 4.5, z: 5.5, sh: 'rect', hall: 0 }, { x: 8.5, z: 5.5, sh: 'round', hall: 0 }, { x: 4.5, z: 9, sh: 'round', hall: 0 }, { x: 8.5, z: 9, sh: 'rect', hall: 0 },
+    { x: 12.5, z: 5.5, sh: 'rect', hall: 1 }, { x: 12.5, z: 9, sh: 'round', hall: 1 }, { x: 16, z: 5.5, sh: 'round', hall: 2 },
+  ];
+  const tableN = (hall) => TABLES.filter((t) => t.hall <= hall).length;
+  const BAR = { seats: [7.1, 8.5, 9.9, 11.3], z: 3.4 };
+  const DOOR = { x: 17.6, z: 8.8 }, STAIRS = { x: 16.4, z: 3.75 }, INJ = { x: 16.3, z: 7.7 };
+  const WALLS = [{ wall: 'back', x: 5.4, z: 0 }, { wall: 'back', x: 9.4, z: 0 }, { wall: 'back', x: 13, z: 0 }, { wall: 'left', x: 0, z: 6.6 }, { wall: 'left', x: 0, z: 8.2 }];
+  const BEAMS = [{ x: 6.6, z: 7 }, { x: 9, z: 7 }, { x: 12, z: 7 }, { x: 15.5, z: 7 }];
+  const CRATES = [[1, 11.6, 4.6, 13.8, 6.4], [1, 11.8, 8, 13.6, 9.8], [2, 15.2, 4.8, 16.8, 6.4]];   // [이 홀 단계가 되면 사라짐, 상자]
+  const PILE = { x0: 0, z0: 9.4, x1: 0.7, z1: 10.4 };
+  const cellOf = (x, z) => [clamp(Math.floor(x / CS), 0, GX - 1), clamp(Math.floor(z / CS), 0, GZ - 1)];
+  const cid = (ix, iz) => iz * GX + ix;
+  const cellAt = (x, z) => cid(clamp(Math.floor(x / CS), 0, GX - 1), clamp(Math.floor(z / CS), 0, GZ - 1));
+  function mark(blk, x0, z0, x1, z1, pad, v) {
+    pad = pad == null ? 0.12 : pad;
+    for (let iz = 0; iz < GZ; iz++) for (let ix = 0; ix < GX; ix++) {
+      const cx = (ix + 0.5) * CS, cz = (iz + 0.5) * CS;
+      if (cx > x0 - pad && cx < x1 + pad && cz > z0 - pad && cz < z1 + pad) blk[cid(ix, iz)] = v || 1;
+    }
+  }
+  function stations(nck) {
+    const S = {};
+    const sta = (id, k, x0, z0, x1, z1, spots) => { S[id] = { id, k, x0, z0, x1, z1, x: (x0 + x1) / 2, z: (z0 + z1) / 2, spots }; };
+    sta('pot', 'pot', 0.8, 0, 2.6, 1.2, [[1.7, 1.8]]);
+    sta('oven', 'oven', 3.0, 0, 4.6, 1.2, [[3.8, 1.8]]);
+    sta('board', 'board', 0, 2.4, 1.1, 4.2, [[1.7, 3.3]]);
+    sta('tub', 'tub', 0, 5.0, 1.1, 6.2, [[1.7, 5.6]]);
+    sta('hearth', 'hearth', 0, 7.2, 0.95, 9.2, [[1.5, 8.2]]);
+    S.hearth.pile = Object.assign({}, PILE);
+    for (let i = 0; i < nck; i++) { const x = 6.8 + i * 1.08; S['k' + i] = { id: 'k' + i, k: 'cask', i, x0: x - 0.45, z0: 0, x1: x + 0.45, z1: 1.0, x, z: 0.5, spots: [[x, 1.6]] }; }
+    return S;
+  }
+  const rot = (r) => (((r | 0) % 4) + 4) % 4;
+  const tHalf = (sh, r) => (sh === 'rect' ? (r % 2 ? [0.45, 0.75] : [0.75, 0.45]) : [0.55, 0.55]);
+  function tSeats(sh, x, z, r) {
+    const out = [];
+    if (sh === 'rect') { for (const a of [-0.4, 0.4]) for (const b of [-1, 1]) out.push(r % 2 ? { x: x + b * 0.88, z: z + a, yaw: b > 0 ? -Math.PI / 2 : Math.PI / 2 } : { x: x + a, z: z + b * 0.88, yaw: b > 0 ? Math.PI : 0 }); }
+    else for (let k = 0; k < 3; k++) { const a = k * Math.PI * 2 / 3 + 0.5 + r * Math.PI / 2; out.push({ x: x + Math.sin(a) * 0.95, z: z + Math.cos(a) * 0.95, yaw: a + Math.PI }); }
+    return out;
+  }
+  const dSize = (D, r) => (r % 2 ? [D.dp, D.w] : [D.w, D.dp]);
+  function flood(blk) {
+    const seen = new Uint8Array(GX * GZ), q = [cellAt(DOOR.x, DOOR.z)]; if (blk[q[0]]) return seen; seen[q[0]] = 1;
+    while (q.length) {
+      const c = q.pop(), x = c % GX, z = (c / GX) | 0;
+      if (x > 0 && !seen[c - 1] && !blk[c - 1]) { seen[c - 1] = 1; q.push(c - 1); }
+      if (x < GX - 1 && !seen[c + 1] && !blk[c + 1]) { seen[c + 1] = 1; q.push(c + 1); }
+      if (z > 0 && !seen[c - GX] && !blk[c - GX]) { seen[c - GX] = 1; q.push(c - GX); }
+      if (z < GZ - 1 && !seen[c + GX] && !blk[c + GX]) { seen[c + GX] = 1; q.push(c + GX); }
+    }
+    return seen;
+  }
+  function fixedBlocks(blk, S, hall, codes) {
+    const v = (n) => (codes ? n : 1);
+    for (const k in S) if (S[k].k !== 'cask') mark(blk, S[k].x0, S[k].z0, S[k].x1, S[k].z1, 0.12, v(1));
+    mark(blk, PILE.x0, PILE.z0, PILE.x1, PILE.z1, 0.05, v(1));
+    mark(blk, 6.2, 0, 13.3, 1.0, 0.12, v(1));     // 술통 선반
+    mark(blk, 6.2, 2.3, 12.6, 2.9, 0.12, v(2));   // 계산대
+    mark(blk, 15.2, 0, 18, 3.2, 0.12, v(7));      // 계단
+    const crates = CRATES.filter((c) => hall < c[0]).map((c) => c.slice(1));
+    for (const c of crates) mark(blk, c[0], c[1], c[2], c[3], 0.12, v(3));
+    return crates;
+  }
+  function layout(st) {
+    const hall = upLv(st, 'hall'), nck = caskCap(st), blk = new Uint8Array(GX * GZ), S = stations(nck);
+    const crates = fixedBlocks(blk, S, hall);
+    const tbs = [], seats = [], deco = [], N = tableN(hall);
+    const free = [];
+    for (let ti = 0; ti < N; ti++) {
+      const p = st.tb && st.tb[ti] !== undefined ? st.tb[ti] : [TABLES[ti].x, TABLES[ti].z, 0]; if (!p) continue;
+      const sh = TABLES[ti].sh, r = rot(p[2]), [hx, hz] = tHalf(sh, r);
+      const tb = { i: tbs.length, ti, x: p[0], z: p[1], r, sh, seats: [], dm: 0, dp: 0, spots: [], x0: p[0] - hx, x1: p[0] + hx, z0: p[1] - hz, z1: p[1] + hz };
+      for (const s of tSeats(sh, p[0], p[1], r)) { seats.push({ tb: tb.i, x: s.x, z: s.z, yaw: s.yaw, g: -1, brk: 0, c: 0 }); free.push(cellAt(s.x, s.z)); }
+      mark(blk, tb.x0, tb.z0, tb.x1, tb.z1, 0.05); tbs.push(tb);
+    }
+    if (hall >= 2) {
+      const tb = { i: tbs.length, ti: -1, bar: 1, x: 9.2, z: 2.6, r: 0, sh: 'bar', seats: [], dm: 0, dp: 0, spots: [], x0: 6.2, x1: 12.6, z0: 2.3, z1: 2.9 };
+      for (const x of BAR.seats) { seats.push({ tb: tb.i, x, z: BAR.z, yaw: Math.PI, g: -1, brk: 0, c: 0 }); free.push(cellAt(x, BAR.z)); }
+      tbs.push(tb);
+    }
+    for (const id of st.deco) {
+      const D = DC[id], p = st.pl && st.pl[id]; if (!D || (!p && D.way !== 'seat')) continue;
+      if (D.way === 'floor') {
+        const r = rot(p[2]), [w, dp] = dSize(D, r);
+        deco.push({ id, way: 'floor', x: p[0], z: p[1], r, w, dp });
+        if (!D.flat) mark(blk, p[0] - w / 2, p[1] - dp / 2, p[0] + w / 2, p[1] + dp / 2, 0);
+      } else if (D.way === 'seat') deco.push({ id, way: 'seat', x: 0, z: 0, r: 0 });
+      else { const q = (D.way === 'wall' ? WALLS : BEAMS)[p[0]]; if (q) deco.push({ id, way: D.way, s: p[0], x: q.x, z: q.z, r: 0, wall: q.wall }); }
+    }
+    for (const c of free) blk[c] = 0;
+    seats.forEach((s, i) => tbs[s.tb].seats.push(i));
+    const reach = flood(blk);
+    // 식탁 쓰는 자리: 가장자리 0.65m 밖 후보 중 걸어서 닿을 수 있고 의자와 겹치지 않는 곳
+    for (const tb of tbs) {
+      const cand = [];
+      if (tb.bar) for (const x of BAR.seats) cand.push([x, 1.75]);
+      else {
+        const ex = (tb.x1 - tb.x0) / 2 + 0.65, ez = (tb.z1 - tb.z0) / 2 + 0.65;
+        for (const [dx, dz] of [[-ex, 0], [ex, 0], [0, -ez], [0, ez], [-ex, -ez], [ex, -ez], [-ex, ez], [ex, ez]]) cand.push([tb.x + dx, tb.z + dz]);
+      }
+      for (const p of cand) {
+        if (p[0] < 0.3 || p[0] > WX - 0.3 || p[1] < 0.3 || p[1] > WZ - 0.3) continue;
+        if (!reach[cellAt(p[0], p[1])]) continue;
+        if (!tb.bar && seats.some((s) => s.tb === tb.i && Math.hypot(s.x - p[0], s.z - p[1]) < 0.45)) continue;
+        tb.spots.push(p);
+      }
+    }
+    const Lay = { blk, S, tbs, seats, crates, hall, nck, deco, reach };
+    seatComfort(st, Lay).forEach((q, i) => { seats[i].c = q.v; });
+    return Lay;
+  }
+  const boxD = (b, x, z) => Math.hypot(Math.max(b.x0 - x, 0, x - b.x1), Math.max(b.z0 - z, 0, z - b.z1));
+  /* 자리 편안함: 난로 3m 안 +6(겨울 +12) · 빛나는 꾸미기 2.5m 안 +3(둘까지) · 문 2m 안 −5 · 솥 · 화덕 연기 2m 안 −4 */
+  function seatComfort(st, Lay) {
+    const win = ssnOf(st) === 3, glows = Lay.deco.filter((d) => DC[d.id].glow);
+    return Lay.seats.map((s) => {
+      const o = { v: 0, hearth: 0, glow: 0, door: 0, smoke: 0 };
+      if (boxD(Lay.S.hearth, s.x, s.z) < 3) o.hearth = win ? 12 : 6;
+      o.glow = 3 * Math.min(2, glows.filter((d) => Math.hypot(d.x - s.x, d.z - s.z) < 2.5).length);
+      if (Math.hypot(DOOR.x + 0.4 - s.x, DOOR.z - s.z) < 2) o.door = -5;
+      if (boxD(Lay.S.pot, s.x, s.z) < 2 || boxD(Lay.S.oven, s.x, s.z) < 2) o.smoke = -4;
+      o.v = o.hearth + o.glow + o.door + o.smoke;
+      return o;
+    });
+  }
+  /* 격자 맞춤: 식탁은 0.5의 배수, 꾸미기는 가장자리가 격자선에 닿게 */
+  function snap(kind, id, x, z, r) {
+    if (kind === 'tb') return [Math.round(x / CS) * CS, Math.round(z / CS) * CS];
+    const D = DC[id]; if (!D || D.way !== 'floor') return [x, z];
+    const [w, dp] = dSize(D, rot(r)), f = (v, s) => Math.round((v - s / 2) / CS) * CS + s / 2;
+    return [f(x, w), f(z, dp)];
+  }
+  const CLAIM = ['', '작업대에 걸림', '계산대에 걸림', '창고 상자에 걸림', '다른 식탁에 걸림', '꾸미기에 걸림', '문가를 비워 둠', '계단 앞을 비워 둠'];
+  /* 놓을 수 있으면 null, 아니면 까닭 */
+  function canPlace(st, kind, id, x, z, r) {
+    x = +x; z = +z; if (!isFinite(x) || !isFinite(z)) return '홀 밖';
+    r = rot(r); [x, z] = snap(kind, id, x, z, r);
+    const hall = upLv(st, 'hall'), g = Object.assign({}, st, { tb: (st.tb || []).slice(), pl: Object.assign({}, st.pl) });
+    const D = kind === 'tb' ? null : DC[id];
+    if (kind === 'tb') { if (!(id >= 0 && id < tableN(hall))) return '없는 식탁'; g.tb[id] = null; }
+    else { if (!D || D.way !== 'floor') return '걸 수 없는 꾸미기'; if (!st.deco.includes(id)) g.deco = st.deco.concat(id); delete g.pl[id]; }
+    // 차지할 칸
+    const cells = new Uint8Array(GX * GZ);
+    if (kind === 'tb') {
+      const sh = TABLES[id].sh, [hx, hz] = tHalf(sh, r), ss = tSeats(sh, x, z, r);
+      if (x - hx < 0 || x + hx > WX || z - hz < 0 || z + hz > WZ || ss.some((s) => s.x < 0.25 || s.x > WX - 0.25 || s.z < 0.25 || s.z > WZ - 0.25)) return '홀 밖';
+      mark(cells, x - hx, z - hz, x + hx, z + hz, 0.05); for (const s of ss) cells[cellAt(s.x, s.z)] = 1;
+    } else {
+      const [w, dp] = dSize(D, r);
+      if (x - w / 2 < -0.01 || x + w / 2 > WX + 0.01 || z - dp / 2 < -0.01 || z + dp / 2 > WZ + 0.01) return '홀 밖';
+      mark(cells, x - w / 2, z - dp / 2, x + w / 2, z + dp / 2, 0);
+    }
+    // 이미 찬 칸
+    const own = new Uint8Array(GX * GZ), S = stations(6);
+    fixedBlocks(own, S, hall, true);
+    if (D && D.flat) { for (const id2 in g.pl) if (DC[id2] && DC[id2].flat) { const q = g.pl[id2], [w, dp] = dSize(DC[id2], rot(q[2])); mark(own, q[0] - w / 2, q[1] - dp / 2, q[0] + w / 2, q[1] + dp / 2, 0, 5); } }
+    else {
+      mark(own, 15.7, 7, 18, 10.5, 0, 6); mark(own, 15.7, 3.2, 17.2, 4.2, 0, 7);
+      for (const k in S) for (const p of S[k].spots) own[cellAt(p[0], p[1])] = 1;
+      for (const bx of BAR.seats) own[cellAt(bx, BAR.z)] = 2;
+      g.tb.forEach((q, i) => { if (!q || i >= tableN(hall)) return; const sh = TABLES[i].sh, [hx, hz] = tHalf(sh, rot(q[2])); mark(own, q[0] - hx, q[1] - hz, q[0] + hx, q[1] + hz, 0.05, 4); for (const s of tSeats(sh, q[0], q[1], rot(q[2]))) own[cellAt(s.x, s.z)] = 4; });
+      for (const id2 in g.pl) { const E = DC[id2]; if (!E || E.way !== 'floor' || E.flat) continue; const q = g.pl[id2], [w, dp] = dSize(E, rot(q[2])); mark(own, q[0] - w / 2, q[1] - dp / 2, q[0] + w / 2, q[1] + dp / 2, 0, 5); }
+    }
+    for (let i = 0; i < cells.length; i++) if (cells[i] && own[i]) return CLAIM[own[i]];
+    if (D && D.flat) return null;
+    if (kind === 'tb') g.tb[id] = [x, z, r]; else g.pl[id] = [x, z, r];
+    return pathsOk(layout(g));
+  }
+  /* 문에서 모든 의자 · 식탁 · 작업대 · 계단 · 부상자 자리까지 길이 있는지 */
+  function pathsOk(Lay) {
+    const at = (x, z) => Lay.reach[cellAt(x, z)];
+    for (const s of Lay.seats) if (!at(s.x, s.z)) return '의자 놓을 틈이 없음';
+    for (const k in Lay.S) for (const p of Lay.S[k].spots) if (!at(p[0], p[1])) return '길이 막힘';
+    for (const t of Lay.tbs) if (!t.spots.length) return '길이 막힘';
+    if (!at(STAIRS.x, STAIRS.z) || !at(INJ.x, INJ.z)) return '길이 막힘';
+    return null;
+  }
+  function canHang(st, id, s) {
+    const D = DC[id]; if (!D || (D.way !== 'wall' && D.way !== 'beam')) return '걸 수 없는 꾸미기';
+    if (!(s >= 0 && s < (D.way === 'wall' ? WALLS : BEAMS).length)) return '없는 칸';
+    for (const k in st.pl) if (k !== id && DC[k] && DC[k].way === D.way && st.pl[k][0] === s) return '그 칸에는 이미 걸려 있음';
+    return null;
+  }
+  /* 가까운 곳부터 놓을 수 있는 자리 찾기 → [x, z, r] 또는 null */
+  function findSpot(st, kind, id, at) {
+    if (!canPlace(st, kind, id, at[0], at[1], at[2] || 0)) return [...snap(kind, id, at[0], at[1], at[2] || 0), at[2] || 0];
+    const c = [];
+    for (let iz = 0; iz <= GZ; iz++) for (let ix = 0; ix <= GX; ix++) c.push([ix * CS, iz * CS]);
+    c.sort((a, b) => Math.hypot(a[0] - at[0], a[1] - at[1]) - Math.hypot(b[0] - at[0], b[1] - at[1]));
+    for (const p of c) for (const r of [at[2] || 0, (at[2] || 0) + 1]) if (!canPlace(st, kind, id, p[0], p[1], r)) return [...snap(kind, id, p[0], p[1], r), rot(r)];
+    return null;
+  }
+  function autoPut(st, id) {   // 새 꾸미기를 알아서 놓음(없으면 보관)
+    const D = DC[id]; if (D.way === 'seat') return true;
+    if (D.way === 'floor') { const p = findSpot(st, 'deco', id, D.at); if (p) st.pl[id] = p; return !!p; }
+    const L_ = D.way === 'wall' ? WALLS : BEAMS;
+    for (const s of [D.at[0]].concat(L_.map((_, i) => i))) if (!canHang(st, id, s)) { st.pl[id] = [s]; return true; }
+    return false;
+  }
+
+  function freshReg() { const o = {}; for (const r of REG) o[r.id] = { f: 0, hurt: 0, away: 0, n: 0 }; return o; }
+  function init(players, opts) {
+    opts = opts || {};
+    const n = players.length, R = Math.random;
+    const len = LENS[opts.len] ? opts.len : 'd7';
+    const ssnOpt = { spring: 0, summer: 1, autumn: 2, winter: 3 };
+    const ssn0 = opts.ssn in ssnOpt ? ssnOpt[opts.ssn] : Math.floor(R() * 4);
+    const st = {
+      v: 2, rid: 1 + Math.floor(R() * 1e6), n, nm: players.map((p) => String(p.name || '').slice(0, 12)), ai: players.map((p) => !!p.ai), lvs: players.map((p) => (p.ai ? p.lv || 2 : 0)),
+      len, days: LENS[len].days, goal: LENS[len].goal, day: 1, ssn0, ph: 'morn', seq: 1,
+      money: 140, xp: 0, lab: 0,
+      inv: { barley: 4, malt: 3, hops: 2, honey: 0, apple: 5, potato: 7, onion: 3, meat: 2, fish: 0, flour: 4, cheese: 2, herb: 2, wood: 6 },
+      kiln: 0, ck: [{ r: 'ale', d: 3, q: 2, sv: 12 }, { r: 'cider', d: 1, q: 2, sv: 12 }, null],
+      dish: {}, plots: [{ c: 'herb', g: 1 }, { c: 'potato', g: 2 }, null, null],
+      clean: 85, menu: {}, tb: TABLES.slice(0, 4).map((t) => [t.x, t.z, 0]), deco: [], pl: {}, up: {}, rooms: ['dorm'], staff: [],
+      reg: freshReg(), rec: [], board: [], trips: [], news: [], ev: null, evN: null,
+      rdy: Array(n).fill(0), log: [], rpt: null, hist: [], brk: 0, sv: 1 + Math.floor(R() * 2e9),
+      tot: { g: 0, lost: 0, angry: 0, inc: 0, tip: 0, room: 0, cost: 0, srv: Array(n).fill(0), best: 0, brawl: 0, full: 0, perf: 0, toast: 0, save: 0, grab: 0, quest: 0 },
+    };
+    for (const id of RARE_IDS) st.inv[id] = 0;
+    for (const d of DISH) st.dish[d.id] = [0, 0];
+    st.lab = labMax(st);
+    logp(st, '1일째 아침 · ' + SEASONS[ssn0].nm + '. 발효통 하나는 에일이 다 익어 꼭지를 달았음.');
+    return st;
+  }
+  /* 옛 저장판(v:1) → v:2. 침대 · 침구 확장은 방으로 바꾸고, 꾸미기는 빈 자리에 놓음. v:2는 그대로 돌려줌 */
+  function upgrade(old) {
+    if (!old || old.v >= 2) return old;
+    const st = copy(old); st.v = 2; st.up = st.up || {};
+    const beds = st.up.beds || 0, linen = st.up.linen || 0; delete st.up.beds; delete st.up.linen;
+    st.rooms = Array.from({ length: Math.min(4, 1 + Math.ceil(beds / 2)) }, (_, i) => (linen >= 2 && i === 0 ? 'single' : linen >= 1 && i <= 1 ? 'twin' : 'dorm'));
+    st.up.room = st.rooms.length - 1;
+    st.inv = st.inv || {}; if (st.inv.wood == null) st.inv.wood = 6; for (const id of RARE_IDS) st.inv[id] = st.inv[id] || 0;
+    st.dish = st.dish || {}; for (const d of DISH) if (!Array.isArray(st.dish[d.id])) st.dish[d.id] = [0, 0];
+    st.menu = {}; st.reg = freshReg(); st.rec = []; st.board = []; st.trips = []; st.news = []; st.pl = {}; st.deco = (st.deco || []).filter((d) => DC[d]);
+    st.tb = TABLES.slice(0, tableN(upLv(st, 'hall'))).map((t) => [t.x, t.z, 0]);
+    for (const d of st.deco) autoPut(st, d);
+    for (const k of ['full', 'perf', 'toast', 'save', 'grab', 'quest']) st.tot[k] = st.tot[k] || 0;
+    if (st.rpt) st.rpt = Object.assign({ full: 0, perf: 0, burnt: 0, toast: 0, save: 0, grab: 0, runLost: 0, joy: 0, party: 0, wood: 0, sleep: [], story: [], gift: [] }, st.rpt);
+    if (st.ph === 'night') st.board = rollBoard(st);
+    return st;
+  }
+  function logp(st, s) { st.log.push(s); if (st.log.length > 8) st.log.splice(0, st.log.length - 8); }
+  const fmtNeed = (need) => Object.keys(need).map((k) => ING[k].nm + ' ' + need[k]).join(' · ');
+  function hasNeed(st, need) { for (const k in need) if ((st.inv[k] || 0) < need[k]) return false; return true; }
+  function takeNeed(st, need) { for (const k in need) st.inv[k] -= need[k]; }
+  function needCost(st, need) { let c = 0; for (const k in need) c += Math.max(0, need[k] - (st.inv[k] || 0)) * price(st, k); return c; }
+
+  /* ======================= 의뢰 ======================= */
+  function rollBoard(st) {
+    const left = st.days - st.day, lv = lvOf(st.xp); if (left <= 0) return [];
+    const w = {}; for (const q of QUEST) if (q.rep <= lv && q.days <= left && !st.trips.some((t) => t.q === q.id)) w[q.id] = 1 / (1 + Math.max(0, lv - q.rep) * 0.35);
+    const out = [], n = Math.random() < 0.45 ? 3 : 2;
+    while (out.length < n && Object.keys(w).length) { const k = pickW(Math.random, w); out.push(k); delete w[k]; }
+    return out;
+  }
+  const questWho = (st) => REG.filter((r) => { const q = st.reg[r.id]; return q.f >= 1 && !q.away && !q.hurt; }).map((r) => r.id);
+  function packable(st) {
+    const o = {}; for (const c of st.ck) if (cReady(c) && c.sv > 0) o[c.r] = (o[c.r] || 0) + c.sv;
+    for (const d of DISH) { const n = dishStock(st, d.id); if (n > 0) o[d.id] = n; }
+    return Object.keys(o).map((id) => ({ id, n: o[id] }));
+  }
+  /* 성공률: 0.74 − 0.14×위험 + 갖춘 장기마다 0.16(둘 다 가지면 +0.04) + 친분 하나에 0.035 + 둘이 가면 0.06 + 도시락(특선 0.05 · 그 밖 0.02씩) */
+  function questOdds(st, qid, who, fd) {
+    const Q = QS[qid]; if (!Q) return 0;
+    let p = 0.74 - 0.14 * Q.risk;
+    for (const s of Q.sk) { const k = who.filter((w) => RG[w] && RG[w].sk.includes(s)).length; if (k) p += 0.16 + (k > 1 ? 0.04 : 0); }
+    for (const w of who) p += 0.035 * ((st.reg[w] && st.reg[w].f) || 0);
+    if (who.length > 1) p += 0.06;
+    for (const f of fd || []) { const D = DR[f] || DS[f]; if (D) p += D.sp ? 0.05 : 0.02; }
+    return Math.round(clamp(p, 0.05, 0.95) * 100) / 100;
+  }
+  function takeFood(st, id) {
+    if (DR[id]) { const i = st.ck.findIndex((c) => cReady(c) && c.r === id && c.sv > 0); if (i < 0) return false; if (--st.ck[i].sv <= 0) st.ck[i] = null; return true; }
+    const a = st.dish[id]; if (!a) return false; if (a[1] > 0) a[1]--; else if (a[0] > 0) a[0]--; else return false; return true;
+  }
+  const RES_NM = ['실패', '간신히', '성공'];
+  function questText(nw) {
+    const Q = QS[nw.q]; if (!Q) return { h: '', p: '' };
+    const got = []; if (nw.money) got.push('은화 ' + nw.money); if (nw.xp) got.push('명성 ' + nw.xp); if (nw.rn) got.push(ING[nw.rare].nm + ' ' + nw.rn); if (nw.rec) got.push('조리법 「' + (DR[nw.rec] || DS[nw.rec]).nm + '」');
+    return { h: Q.nm + ' · ' + RES_NM[nw.res], p: [Q.bad, Q.mid, Q.ok][nw.res] + (got.length ? ' (' + got.join(' · ') + ')' : ''), who: nw.who.map((w) => RG[w].nm).join(' · ') };
+  }
+  function tripsHome(ns) {   // 아침: 돌아온 의뢰
+    ns.news = [];
+    for (const t of ns.trips.filter((x) => x.back <= ns.day)) {
+      const Q = QS[t.q], u = Math.random(), res = u < t.p ? 2 : u < t.p + (1 - t.p) * 0.45 ? 1 : 0;
+      const k = res === 2 ? 1 : res === 1 ? 0.5 : 0, nw = { q: t.q, who: t.who, res, money: Math.round(Q.money * k * (hasPerk(ns, 'robber') ? 1.25 : 1)), xp: Math.round(Q.xp * k), rare: Q.rare && k ? Q.rare : '', rn: Q.rare ? Math.ceil(Q.rn * k) : 0, rec: '' };
+      ns.money += nw.money; ns.xp += nw.xp; if (res === 2) ns.tot.quest++;
+      if (nw.rn) { ns.inv[nw.rare] = (ns.inv[nw.rare] || 0) + nw.rn; const rc = SPEC_OF[nw.rare]; if (rc && !ns.rec.includes(rc)) { ns.rec.push(rc); nw.rec = rc; } }
+      for (const w of t.who) { ns.reg[w].away = 0; if (!res) ns.reg[w].hurt = 2; }
+      ns.news.push(nw);
+      logp(ns, '의뢰 「' + Q.nm + '」 ' + RES_NM[res] + (nw.money ? ' · 은화 ' + nw.money : '') + (nw.rec ? ' · 조리법 ' + (DR[nw.rec] || DS[nw.rec]).nm : '') + (res ? '' : ' · 이틀 앓아누움'));
+    }
+    ns.trips = ns.trips.filter((x) => x.back > ns.day);
+  }
+
+  /* ======================= 관리 행동 (아침 · 밤) =======================
+     mg(st, seat, a) → st를 고쳐 돌려줌. 안 되면 Error(이유) 던짐(던질 때 st는 그대로). 호스트(로컬)만 부름. */
+  function useLab(st, n) { if (st.lab < n) throw new Error('일손이 모자람 (남은 일손 ' + st.lab + ')'); st.lab -= n; }
+  function pay(st, p) { if (st.money < p) throw new Error('은화가 모자람 (필요 ' + p + ')'); st.money -= p; st.tot.cost += p; }
+  const needLab = (st, n) => { if (st.lab < n) throw new Error('일손이 모자람 (남은 일손 ' + st.lab + ')'); };
+  function why(st, a) { try { mg(copy(st), -1, a); return null; } catch (e) { return String(e.message || e); } }
+  function mg(st, seat, a) {
+    if (!a || typeof a !== 'object') throw new Error('잘못된 요청');
+    const k = a.k, lv = lvOf(st.xp);
+    if (k === 'rdy') { if (seat >= 0 && seat < st.n) st.rdy[seat] = a.on ? 1 : 0; return st; }
+    if (st.ph === 'morn' || st.ph === 'night') {
+      if (k === 'tb') {
+        const i = a.i | 0, no = canPlace(st, 'tb', i, a.x, a.z, a.r); if (no) throw new Error(no);
+        st.tb[i] = [...snap('tb', i, +a.x, +a.z, a.r), rot(a.r)]; return st;
+      }
+      if (k === 'put') {
+        const D = DC[a.id]; if (!D) throw new Error('없는 꾸미기'); if (!st.deco.includes(D.id)) throw new Error('들이지 않은 꾸미기');
+        if (D.way === 'floor') { const no = canPlace(st, 'deco', D.id, a.x, a.z, a.r); if (no) throw new Error(no); st.pl[D.id] = [...snap('deco', D.id, +a.x, +a.z, a.r), rot(a.r)]; }
+        else { const s = a.s | 0, no = canHang(st, D.id, s); if (no) throw new Error(no); st.pl[D.id] = [s]; }
+        return st;
+      }
+      if (k === 'stash') { if (!st.pl[a.id]) throw new Error('놓여 있지 않음'); delete st.pl[a.id]; return st; }
+      if (k === 'tidy') { for (let t = 0; t < 2; t++) st.tb.forEach((_, i) => { const d = TABLES[i]; if (!canPlace(st, 'tb', i, d.x, d.z, 0)) st.tb[i] = [d.x, d.z, 0]; }); return st; }
+    }
+    if (st.ph === 'morn') {
+      if (k === 'buy') {
+        const it = a.it, n = clamp(a.n | 0, 1, 40);
+        if (!ING[it]) throw new Error('없는 재료');
+        if (ING[it].rare) throw new Error('장터에 없는 재료');
+        pay(st, price(st, it) * n); st.inv[it] = (st.inv[it] || 0) + n;
+        return st;
+      }
+      if (k === 'malt') {
+        const n = Math.min(st.inv.barley || 0, kilnCap(st) - st.kiln, a.n == null ? 99 : a.n | 0);
+        if (n <= 0) throw new Error(st.kiln >= kilnCap(st) ? '건조대가 가득 참' : '보리가 없음');
+        useLab(st, 1); st.inv.barley -= n; st.kiln += n;
+        logp(st, '보리 ' + n + '자루를 건조대에 펼침 · 내일 아침 맥아');
+        return st;
+      }
+      if (k === 'brew') {
+        const i = a.i | 0, D = DR[a.r];
+        if (!D || !knows(st, D)) throw new Error('아직 빚을 수 없는 술');
+        if (i < 0 || i >= caskCap(st) || st.ck[i]) throw new Error('빈 발효통이 아님');
+        if (!hasNeed(st, D.need)) throw new Error('재료 부족 · ' + fmtNeed(D.need));
+        useLab(st, 1); takeNeed(st, D.need);
+        st.ck[i] = { r: D.id, d: 0, q: 2 + upLv(st, 'kettle') + (D.sp ? 1 : 0), sv: D.sv };
+        logp(st, (i + 1) + '번 통에 ' + D.nm + ' 담금 · ' + D.days + '일 뒤 완성');
+        return st;
+      }
+      if (k === 'dump') {
+        const i = a.i | 0; if (!st.ck[i]) throw new Error('빈 통');
+        st.ck[i] = null; return st;
+      }
+      if (k === 'prep') {
+        const D = DS[a.r];
+        if (!D || !knows(st, D)) throw new Error('아직 만들 수 없는 요리');
+        if (!hasNeed(st, D.need)) throw new Error('재료 부족 · ' + fmtNeed(D.need));
+        useLab(st, 1); takeNeed(st, D.need); st.dish[D.id][0] += D.n;
+        logp(st, D.nm + ' 밑준비 · ' + D.n + '인분');
+        return st;
+      }
+      if (k === 'plant') {
+        const i = a.i | 0, C = CR[a.c];
+        if (!C) throw new Error('없는 작물');
+        if (i < 0 || i >= plotCap(st) || st.plots[i]) throw new Error('빈 이랑이 아님');
+        if (SEASONS[ssnOf(st)].grow <= 0) throw new Error('겨울에는 씨를 뿌릴 수 없음');
+        needLab(st, 1); pay(st, C.seed); useLab(st, 1);
+        st.plots[i] = { c: C.id, g: 0 };
+        return st;
+      }
+      if (k === 'harvest') {
+        const i = a.i | 0, p = st.plots[i];
+        if (!p || p.g < CR[p.c].days) throw new Error('아직 거둘 때가 아님');
+        st.inv[p.c] = (st.inv[p.c] || 0) + CR[p.c].y; st.plots[i] = null;
+        logp(st, CR[p.c].nm + ' ' + CR[p.c].y + ' 거둠');
+        return st;
+      }
+      if (k === 'clean') {
+        if (st.clean >= 100) throw new Error('이미 깨끗함');
+        useLab(st, 2); st.clean = 100; logp(st, '홀 청소 · 청결 100');
+        return st;
+      }
+      if (k === 'menu') {
+        const D = DR[a.it] || DS[a.it]; if (!D) throw new Error('없는 품목');
+        const v = a.v | 0; if (v < 0 || v > 3) throw new Error('잘못된 값');
+        if (v === 2) delete st.menu[D.id]; else st.menu[D.id] = v;
+        return st;
+      }
+    }
+    if (st.ph === 'night') {
+      if (k === 'up') {
+        const U = UP[a.id]; if (!U) throw new Error('없는 항목');
+        const l = upLv(st, U.id), L_ = U.lv[l];
+        if (!L_) throw new Error('이미 끝까지 들임');
+        if ((L_.rep || 1) > lv) throw new Error('명성 ' + L_.rep + '단계부터');
+        let tb = null;
+        if (U.id === 'hall') {   // 새 식탁 자리부터 찾음
+          const g = Object.assign({}, st, { up: Object.assign({}, st.up, { hall: l + 1 }), tb: st.tb.slice() });
+          for (let i = st.tb.length; i < tableN(l + 1); i++) g.tb[i] = null;
+          for (let i = st.tb.length; i < tableN(l + 1); i++) { const p = findSpot(g, 'tb', i, [TABLES[i].x, TABLES[i].z, 0]); if (!p) throw new Error('식탁 놓을 자리가 없음'); g.tb[i] = p; }
+          tb = g.tb;
+        }
+        pay(st, L_.p); st.up[U.id] = l + 1; if (tb) st.tb = tb;
+        if (U.id === 'cask') st.ck.push(null);
+        if (U.id === 'plots') st.plots.push(null, null);
+        if (U.id === 'room') st.rooms.push('dorm');
+        logp(st, U.nm + (U.lv.length > 1 ? ' ' + (l + 1) + '단계' : '') + ' · 은화 ' + L_.p);
+        return st;
+      }
+      if (k === 'deco') {
+        const D = DC[a.id]; if (!D) throw new Error('없는 꾸미기');
+        if (st.deco.includes(D.id)) throw new Error('이미 들임');
+        if (D.reg) throw new Error('단골에게서만 받음');
+        if (D.rep > lv) throw new Error('명성 ' + D.rep + '단계부터');
+        pay(st, D.p); st.deco.push(D.id);
+        const ok = autoPut(st, D.id);
+        logp(st, D.nm + ' 들임 · 은화 ' + D.p + (ok ? '' : ' · 놓을 자리가 없어 보관'));
+        return st;
+      }
+      if (k === 'hire') {
+        const S = SF[a.id]; if (!S) throw new Error('없는 일꾼');
+        if (st.staff.includes(S.id)) throw new Error('이미 고용 중');
+        if (S.rep > lv) throw new Error('명성 ' + S.rep + '단계부터');
+        st.staff.push(S.id); logp(st, S.nm + ' 고용 · 하루 품삯 ' + S.wage);
+        return st;
+      }
+      if (k === 'fire') {
+        const i = st.staff.indexOf(a.id); if (i < 0) throw new Error('고용하지 않음');
+        st.staff.splice(i, 1); logp(st, SF[a.id].nm + ' 내보냄');
+        return st;
+      }
+      if (k === 'room') {
+        const i = a.i | 0, K = RM[a.kind]; if (!K) throw new Error('없는 방 종류');
+        if (!st.rooms[i]) throw new Error('아직 열지 않은 방');
+        if (st.rooms[i] === K.id) throw new Error('이미 그 방');
+        if (K.rep > lv) throw new Error('명성 ' + K.rep + '단계부터');
+        pay(st, K.cost); st.rooms[i] = K.id; logp(st, (i + 1) + '번 방을 ' + K.nm + '으로 꾸밈 · 은화 ' + K.cost);
+        return st;
+      }
+      if (k === 'send') {
+        const Q = QS[a.q]; if (!Q || !st.board.includes(a.q)) throw new Error('게시판에 없는 의뢰');
+        const who = Array.isArray(a.who) ? a.who.filter((w, i, L_) => L_.indexOf(w) === i) : [];
+        if (who.length < 1 || who.length > 2 || who.some((w) => !RG[w])) throw new Error('단골 한두 명을 고름');
+        for (const w of who) { const r = st.reg[w]; if (r.f < 1) throw new Error('친분 1부터 맡길 수 있음'); if (r.hurt) throw new Error('앓아누운 단골'); if (r.away) throw new Error('이미 길을 떠남'); }
+        if (st.day + Q.days > st.days) throw new Error('영업 기간 안에 돌아오지 못함');
+        const fd = Array.isArray(a.fd) ? a.fd : []; if (fd.length !== 2) throw new Error('도시락 두 몫이 필요');
+        const has = {}; packable(st).forEach((p) => { has[p.id] = p.n; });
+        for (const f of fd) { if (!(has[f] > 0)) throw new Error('남은 ' + ((DR[f] || DS[f] || {}).nm || '음식') + ' 부족'); has[f]--; }
+        const p = questOdds(st, Q.id, who, fd);
+        for (const f of fd) takeFood(st, f);
+        st.board.splice(st.board.indexOf(Q.id), 1); for (const w of who) st.reg[w].away = 1;
+        st.trips.push({ q: Q.id, who, back: st.day + Q.days, fd: fd.slice(), p });
+        logp(st, who.map((w) => RG[w].nm).join(' · ') + ' — 「' + Q.nm + '」 떠남 · ' + Q.days + '일');
+        return st;
+      }
+    }
+    throw new Error('지금은 할 수 없는 일');
+  }
+
+  /* ======================= 하루 흐름 ======================= */
+  function startSvc(st) {
+    const ns = copy(st);
+    ns.ph = 'svc'; ns.rdy = Array(ns.n).fill(0); ns.sv = 1 + Math.floor(Math.random() * 2e9); ns.seq++;
+    return ns;
+  }
+  /* 영업 결과(out: 시뮬이 돌려준 값) → 밤 결산 */
+  function endSvc(st, out) {
+    const ns = copy(st), e = EV[ns.ev];
+    // 영업 수입 · 남은 재고
+    ns.money += out.inc + out.tip;
+    ns.xp = Math.max(0, ns.xp + out.xp);
+    for (let i = 0; i < ns.ck.length; i++) if (ns.ck[i] && out.ck && out.ck[i] != null) { ns.ck[i].sv = out.ck[i]; if (ns.ck[i].sv <= 0) ns.ck[i] = null; }
+    if (out.dish) for (const r in out.dish) if (ns.dish[r]) { let used = dishStock(ns, r) - out.dish[r]; const a = ns.dish[r]; const o = Math.min(a[1], used); a[1] -= o; used -= o; a[0] = Math.max(0, a[0] - used); }
+    if (out.wood != null) ns.inv.wood = Math.max(0, out.wood);
+    // 객실
+    const sleep = out.sleep || [], roomInc = sleep.reduce((a, s) => a + s[2], 0), rooms = sleep.filter((s) => s[2] > 0).length;
+    ns.money += roomInc;
+    // 비용
+    let wages = 0; for (const s of ns.staff) wages += SF[s].wage;
+    const upkeep = 4 + (ns.up.hall || 0) * 2 + (ns.rooms.length - 1);
+    const repair = (out.brk || 0) * 6;
+    const fee = e && e.fee ? e.fee : 0;
+    const cost = wages + upkeep + repair + fee;
+    ns.money -= cost; ns.tot.cost += cost;
+    // 청결
+    ns.clean = clamp(Math.round(ns.clean - 8 - 4 * (out.spill || 0) - 3 * (out.dirty || 0) - 5 * (out.brawl || 0)), 0, 100);
+    // 단골: 들른 횟수 · 친분 · 기념품
+    const story = [], gift = [];
+    for (const id in out.reg || {}) {
+      const r = ns.reg[id], u = out.reg[id]; if (!r) continue;
+      if (u.seen) r.n++;
+      if (u.hurt) r.hurt = Math.max(r.hurt, 1);
+      const f0 = r.f; r.f = Math.min(4, r.f + (u.up || 0));
+      for (let f = f0 + 1; f <= r.f; f++) { story.push([id, f]); if (f === 4) { const gid = RG[id].gift; if (!ns.deco.includes(gid)) { ns.deco.push(gid); autoPut(ns, gid); gift.push(gid); } } }
+      if (r.f > f0) logp(ns, RG[id].nm + ' · 친분 ' + r.f + (r.f === 4 ? ' · ' + DC[RG[id].gift].nm + '을(를) 맡김' : ''));
+    }
+    // 기록
+    const net = out.inc + out.tip + roomInc - cost, T = ns.tot;
+    T.g += out.served; T.lost += out.lost; T.angry += out.angry; T.inc += out.inc; T.tip += out.tip; T.room += roomInc; T.brawl += out.brawl || 0;
+    for (const k of ['full', 'perf', 'toast', 'save', 'grab']) T[k] = (T[k] || 0) + (out[k] || 0);
+    if (out.srv) out.srv.forEach((v, i) => { if (i < ns.n) T.srv[i] += v; });
+    T.best = Math.max(T.best, out.inc + out.tip + roomInc);
+    const lv0 = lvOf(st.xp), lv1 = lvOf(ns.xp);
+    ns.rpt = { day: ns.day, inc: out.inc, tip: out.tip, room: roomInc, rooms, req: out.roomReq || 0, beds: bedCap(ns), wages, upkeep, repair, fee, net, served: out.served, lost: out.lost, angry: out.angry,
+      xp: out.xp, brawl: out.brawl || 0, spill: out.spill || 0, dirty: out.dirty || 0, sat: out.sat == null ? 0 : out.sat, up: lv1 > lv0 ? lv1 : 0, top: out.top || null,
+      full: out.full || 0, perf: out.perf || 0, burnt: out.burnt || 0, toast: out.toast || 0, save: out.save || 0, grab: out.grab || 0, runLost: out.runLost || 0, joy: out.joy || 0, party: out.party || 0, wood: out.woodUsed || 0, sleep, story, gift };
+    ns.hist.push([ns.day, out.inc + out.tip + roomInc, out.served, out.lost, net]);
+    if (ns.hist.length > 40) ns.hist.shift();
+    ns.evN = rollEvent(ns);   // 내일 사건
+    ns.board = rollBoard(ns);
+    if (lv1 > lv0) logp(ns, '명성이 올라 「' + LEVELS[lv1 - 1].nm + '」로 불리기 시작함');
+    logp(ns, ns.day + '일째 결산 · 손님 ' + out.served + '명 · 순이익 ' + net);
+    ns.ph = 'night'; ns.rdy = Array(ns.n).fill(0); ns.seq++;
+    return ns;
+  }
+  function rollEvent(st) {
+    const nd = st.day + 1, ss = ssnOf(st, nd), R = Math.random, lv = lvOf(st.xp);
+    if (nd > st.days) return null;
+    const stage = placed(st, 'stage');
+    if (R() > (stage ? 0.5 : 0.42)) return null;
+    const w = {};
+    for (const e of EVENT) { if (e.minRep && lv < e.minRep) continue; let x = e.w[ss]; if (e.id === 'bard' && stage) x *= 2.5; if (x > 0) w[e.id] = x; }
+    return pickW(R, w);
+  }
+  function nextDay(st) {
+    const ns = copy(st);
+    ns.board = [];
+    if (ns.day >= ns.days) { ns.ph = 'done'; ns.seq++; return ns; }
+    ns.day++; ns.ev = ns.evN; ns.evN = null; ns.brk = 0;
+    const S = SEASONS[ssnOf(ns)];
+    if (ssnOf(ns) !== ssnOf(ns, ns.day - 1)) logp(ns, S.nm + '이 왔음 · ' + S.d);
+    // 발효 · 숙성(술사의 표식: 다 익은 술은 하루에 이틀치)
+    for (const c of ns.ck) if (c) c.d += cReady(c) && hasPerk(ns, 'mage') ? 2 : 1;
+    // 맥아
+    if (ns.kiln) { ns.inv.malt = (ns.inv.malt || 0) + ns.kiln; logp(ns, '맥아 ' + ns.kiln + ' 마름'); ns.kiln = 0; }
+    // 작물
+    for (const p of ns.plots) if (p && p.g < CR[p.c].days) p.g = Math.min(CR[p.c].days, p.g + S.grow);
+    // 음식: 이틀 지난 것 버림
+    let spoil = 0;
+    for (const r in ns.dish) { const a = ns.dish[r]; spoil += a[1]; a[1] = a[0]; a[0] = 0; }
+    if (spoil) logp(ns, '이틀 지난 음식 ' + spoil + '인분 버림');
+    // 단골이 두고 간 것 · 몸조리 · 의뢰
+    if (hasPerk(ns, 'marsh')) { ns.inv.herb += 2; ns.inv.fish += 1; }
+    if (hasPerk(ns, 'night')) ns.inv.meat += 2;
+    for (const id in ns.reg) if (ns.reg[id].hurt > 0) ns.reg[id].hurt--;
+    tripsHome(ns);
+    const e = EV[ns.ev];
+    if (e) {
+      logp(ns, '오늘 · ' + e.nm + ' — ' + e.d);
+      if (e.tax) { const t = Math.max(10, Math.round(Math.max(0, ns.money) * e.tax)); ns.money -= t; ns.tot.cost += t; logp(ns, '세금 은화 ' + t + ' 냄'); }
+      if (e.frost) { const live = ns.plots.map((p, i) => (p && p.g < CR[p.c].days ? i : -1)).filter((i) => i >= 0); if (live.length) { const i = live[Math.floor(Math.random() * live.length)]; logp(ns, '서리로 ' + CR[ns.plots[i].c].nm + ' 이랑이 상함'); ns.plots[i] = null; } }
+    }
+    ns.lab = labMax(ns); ns.rdy = Array(ns.n).fill(0); ns.ph = 'morn'; ns.seq++;
+    logp(ns, ns.day + '일째 아침 · ' + S.nm);
+    return ns;
+  }
+
+  /* ======================= 관리 AI (아침 · 밤 계획) =======================
+     계획은 순수 함수: 상태 복사본에 mg를 차례로 해 보며 성공한 행동만 모은다. lv 1 쉬움(어림 · 엉뚱한 고르기) · 2 보통 · 3 어려움(수요 · 숙성 · 손익을 꼼꼼히).
+     모든 고르기 = 상황 점수 × 씨앗 버릇(hab) × 흔들림(난이도). */
+  function habitsOf(seed, s) { const R = prng((seed ^ Math.imul(s + 1, 2654435761)) >>> 0); return { bar: R(), kit: R(), cln: R(), brave: R(), spend: R(), thrift: R(), nz: R(), fire: R(), care: R(), roam: R() }; }
+  function demandMix(st) {
+    // 오늘 손님 종류 기대 비율로 술 · 요리 선호 가중(특선은 누구나 조금씩 찾음)
+    const lv = lvOf(st.xp), ss = ssnOf(st), e = EV[st.ev], dr = {}, fd = {};
+    for (const g of GUEST) {
+      if (g.rep > lv && !(e && e.mix && e.mix[g.id])) continue;
+      const w = g.sw[ss] * (e && e.mix && e.mix[g.id] ? 1 + e.mix[g.id] : 1);
+      let s = 0; for (const k in g.dr) s += g.dr[k];
+      for (const k in g.dr) dr[k] = (dr[k] || 0) + w * g.pd * g.dr[k] / s;
+      s = 0; for (const k in g.fd) s += g.fd[k];
+      for (const k in g.fd) fd[k] = (fd[k] || 0) + w * g.pf * g.fd[k] / s;
+    }
+    for (const id of st.rec || []) { if (DR[id]) dr[id] = Object.values(dr).reduce((a, b) => a + b, 0) * 0.3; else fd[id] = Object.values(fd).reduce((a, b) => a + b, 0) * 0.3; }
+    // 곧 들를 단골의 입맛
+    for (const r of REG) if (r.rep <= lv && st.reg && st.reg[r.id].f < 4 && !st.reg[r.id].away && !st.reg[r.id].hurt) { dr[r.dr] = (dr[r.dr] || 0) + 0.12; fd[r.fd] = (fd[r.fd] || 0) + 0.12; }
+    return { dr, fd };
+  }
+  const burnNeed = (st) => { const win = ssnOf(st) === 3; return (win ? 0.8 : 0.55) * (hasPerk(st, 'lamp') ? 0.75 : 1) * 180; };
+  function plan(st, lv, R, hab) {
+    R = R || Math.random; hab = Object.assign({ spend: 0.5, thrift: 0.5, nz: 0.5, fire: 0.5, care: 0.5, roam: 0.5 }, hab);
+    const s = copy(st), acts = [];
+    const tryA = (a) => { try { mg(s, -1, a); acts.push(a); return true; } catch (e) { return false; } };
+    const noise = (lv === 1 ? 0.3 : lv === 2 ? 0.18 : 0.1) * (0.7 + hab.nz * 0.6);
+    const jit = () => 1 + (R() - 0.5) * 2 * noise;
+    const reserve = () => 12 + (lv === 3 ? 10 : 0) + hab.thrift * 8;
+    const buyFor = (need, mult) => {
+      for (const it in need) { const lack = need[it] * (mult || 1) - (s.inv[it] || 0); if (lack > 0) { if (ING[it].rare) return false; const c = price(s, it) * lack; if (s.money - c < reserve()) return false; if (!tryA({ k: 'buy', it, n: lack })) return false; } }
+      return true;
+    };
+    const canGet = (need) => Object.keys(need).every((it) => !ING[it].rare || (s.inv[it] || 0) >= need[it]);
+    const behind = () => { const g = LEVELS[s.goal - 1].xp; return clamp(1 - (s.xp / Math.max(1, g)) / Math.max(0.15, s.day / s.days), -0.5, 1); };   // 목표 명성에 뒤처진 정도
+    if (s.ph === 'morn') {
+      // 1) 거두기
+      s.plots.forEach((p, i) => { if (p && p.g >= CR[p.c].days) tryA({ k: 'harvest', i }); });
+      // 2) 청소
+      if (s.clean < (lv === 1 ? 50 : lv === 2 ? 62 : 72) * (0.92 + hab.care * 0.16) && s.lab >= 2 + Math.min(3, s.n)) tryA({ k: 'clean' });
+      const E = expGuests(s), mix = demandMix(s);
+      // 3) 장작: 오늘 태울 만큼 + 버릇만큼 여유
+      { const want = Math.ceil((burnNeed(s) - 40) / 50 * jit() + 1 + hab.fire * 1.5), lack = Math.min(8, want - (s.inv.wood || 0)); if (lack > 0 && !(lv === 1 && R() < 0.15) && s.money - lack * price(s, 'wood') > 6) tryA({ k: 'buy', it: 'wood', n: lack }); }
+      // 4) 술: 빈 통 채우기
+      if (lv >= 2) s.ck.forEach((c, i) => { if (cReady(c) && c.sv <= (lv === 3 ? 3 : 2) && s.ck.filter((x) => !x).length === 0) tryA({ k: 'dump', i }); });
+      for (let i = 0; i < s.ck.length && s.lab > 0; i++) {
+        if (s.ck[i]) continue;
+        const cand = unlockedD(s).filter((D) => canGet(D.need)).map((D) => {
+          const have = s.ck.filter((c) => c && c.r === D.id).length;
+          let sc = (mix.dr[D.id] || 0.05) * D.p * D.sv / (1 + have * 0.9) - needCost(s, D.need) * 0.6 - D.days * (lv === 3 ? 2.5 : 1.2) + (D.sp ? 25 : 0);
+          if (s.day + D.days > s.days + (lv === 3 ? 0 : 1)) sc -= 60;   // 판이 끝나기 전에 익지 않음
+          return { D, sc: sc * jit() };
+        }).sort((a, b) => b.sc - a.sc);
+        let pick = cand[0];
+        if (lv === 1 && R() < 0.2) pick = cand[Math.floor(R() * cand.length)];
+        if (!pick || pick.sc < -40) break;
+        const D = pick.D;
+        if (!hasNeed(s, D.need) && !buyFor(D.need)) continue;
+        tryA({ k: 'brew', i, r: D.id });
+      }
+      // 맥아 미리 말리기
+      if (s.lab > 1 && s.kiln === 0 && lv >= 2 && s.day < s.days - 1) {
+        const want = Math.min(kilnCap(s), 8), lack = want - (s.inv.barley || 0);
+        if ((s.inv.malt || 0) < 7 && (lack <= 0 || s.money - lack * price(s, 'barley') > reserve() + 40)) { if (lack > 0) tryA({ k: 'buy', it: 'barley', n: lack }); tryA({ k: 'malt', n: want }); }
+      } else if (lv === 1 && s.inv.barley >= 4 && s.lab > 2 && R() < 0.5) tryA({ k: 'malt' });
+      // 5) 요리: 예상 요리 수요만큼(부상자에게 줄 국물 한 솥은 점수로 얹음)
+      const foodNeed = Math.round(E * (lv === 1 ? 0.66 + R() * 0.3 : 0.78) * jit());
+      const total = () => DISH.reduce((a, d) => a + dishStock(s, d.id), 0);
+      let guard = 0;
+      while (total() < foodNeed && s.lab > (lv === 3 ? 1 : 0) && guard++ < 6) {
+        const broth = dishStock(s, 'stew') + dishStock(s, 'soup') + dishStock(s, 'mushstew');
+        const cand = unlockedF(s).filter((D) => canGet(D.need)).map((D) => {
+          const have = dishStock(s, D.id);
+          return { D, sc: ((mix.fd[D.id] || 0.05) * D.p * D.n / (1 + have / D.n) - needCost(s, D.need) * 0.8 + (D.sp ? 20 : 0) + (D.st === 'pot' && broth < 2 ? 6 : 0)) * jit() };
+        }).sort((a, b) => b.sc - a.sc);
+        let pick = cand[0];
+        if (lv === 1 && R() < 0.2) pick = cand[Math.floor(R() * cand.length)];
+        if (!pick) break;
+        const D = pick.D;
+        if (!hasNeed(s, D.need) && !buyFor(D.need)) { const alt = cand.find((c) => hasNeed(s, c.D.need)); if (!alt || !tryA({ k: 'prep', r: alt.D.id })) break; continue; }
+        if (!tryA({ k: 'prep', r: D.id })) break;
+      }
+      // 6) 텃밭
+      if (SEASONS[ssnOf(s)].grow > 0) {
+        for (let i = 0; i < s.plots.length && s.lab > 0; i++) {
+          if (s.plots[i]) continue;
+          const left = s.days - s.day;
+          const opts = CROP.filter((C) => C.days / SEASONS[ssnOf(s)].grow <= left).map((C) => {
+            let sc = C.y * (ING[C.id] ? ING[C.id].p : 2) - C.seed;
+            if (C.id === 'barley' || C.id === 'hops') sc *= 1.25;
+            return { C, sc: sc * jit() };
+          }).sort((a, b) => b.sc - a.sc);
+          if (!opts.length || s.money - opts[0].C.seed < reserve()) break;
+          tryA({ k: 'plant', i, c: opts[0].C.id });
+        }
+      }
+      // 7) 차림표 · 값: 모자라면 비싸게, 남아돌거나 명성이 급하면 싸게, 다른 것으로 충분하면 싼 것은 내림
+      const items = [], stockD = {}; for (const c of s.ck) if (cReady(c)) stockD[c.r] = (stockD[c.r] || 0) + c.sv;
+      for (const D of DRINK) if (stockD[D.id]) items.push({ D, n: stockD[D.id], q: Math.max(...s.ck.filter((c) => cReady(c) && c.r === D.id).map((c) => cQ(s, c))), dem: (mix.dr[D.id] || 0.05), kind: 'd' });
+      for (const D of DISH) if (dishStock(s, D.id)) items.push({ D, n: dishStock(s, D.id), q: D.sp ? 3 : 2, dem: (mix.fd[D.id] || 0.05), kind: 'f' });
+      const sum = { d: 0, f: 0 }, stk = { d: 0, f: 0 }; for (const it of items) { sum[it.kind] += it.dem; stk[it.kind] += it.n; }
+      const bh = behind();
+      for (const it of items) {
+        const want = E * (it.kind === 'd' ? 1.15 : 0.7) * it.dem / Math.max(0.01, sum[it.kind]), tight = clamp(want / it.n - 1, -0.7, 1);
+        const rich = clamp((s.money - 120) / 200, -0.6, 1);
+        const sc = [
+          -30 + (stk[it.kind] - it.n > E * 1.6 ? 18 : 0) - it.dem * 40 - it.D.p,
+          3 + bh * 10 + rich * 5 - tight * 8 + (it.kind === 'f' && s.dish[it.D.id][1] > 3 ? 3 : 0) - hab.spend * 3,
+          7 + hab.care * 2,
+          1 - bh * 9 - rich * 5 + tight * 9 + (it.q >= 4 ? 5 : 0) + hab.thrift * 4,
+        ].map((v) => v + (R() - 0.5) * noise * 24);
+        let v = 0; for (let i = 1; i < 4; i++) if (sc[i] > sc[v]) v = i;
+        if (v !== menuOf(s, it.D.id)) tryA({ k: 'menu', it: it.D.id, v });
+      }
+    } else if (s.ph === 'night') {
+      const lvl = lvOf(s.xp), rpt = s.rpt || {}, left = s.days - s.day;
+      // 의뢰: 성공률 × 몫 − 빈자리 · 다칠 걱정
+      if (left > 0) {
+        let sent = 0;
+        while (sent < 3 && s.board.length) {
+          const who = questWho(s), pk = packable(s).map((p) => ({ id: p.id, n: p.n, v: (DR[p.id] ? DR[p.id].p : DS[p.id].p * (s.dish[p.id][1] > 0 ? 0.2 : 0.8)) })).sort((a, b) => a.v - b.v);
+          if (!who.length || !pk.length) break;
+          const fd = []; for (const p of pk) { while (p.n-- > 0 && fd.length < 2) fd.push(p.id); if (fd.length >= 2) break; }
+          if (fd.length < 2) break;
+          const sets = []; who.forEach((a, i) => { sets.push([a]); for (let j = i + 1; j < who.length; j++) sets.push([a, who[j]]); });
+          let best = null;
+          for (const q of s.board) for (const w of sets) {
+            const Q = QS[q], p = questOdds(s, q, w, fd);
+            const val = p * (Q.money + Q.xp * 3.2 + (Q.rare ? Q.rn * 7 + (s.rec.includes(SPEC_OF[Q.rare]) ? 0 : 14) : 0)) - (1 - p) * 30 * w.length - w.length * (6 + Q.days * 5) - 10 + hab.brave * 10;
+            const sc = val * jit(); if (!best || sc > best.sc) best = { q, w, sc, p };
+          }
+          if (!best || best.sc < (lv === 1 ? -8 : 4)) break;
+          if (lv === 1 && R() < 0.2) break;
+          if (!tryA({ k: 'send', q: best.q, who: best.w, fd })) break;
+          sent++;
+        }
+      }
+      const keep = 50 + (lv === 3 ? 20 : 0) + hab.thrift * 30;
+      const opts = [];
+      const upNext = (id) => { const U = UP[id], l = upLv(s, id); return U.lv[l] && (U.lv[l].rep || 1) <= lvl ? U.lv[l] : null; };
+      const add = (a, p, val) => { if (p != null) opts.push({ a, p, v: val * jit() }); };
+      const up = (id, val) => { const u = upNext(id); if (u) add({ k: 'up', id }, u.p, val); };
+      if (left > 0) {
+        const full = Math.max(0, (rpt.req || 0) - (rpt.rooms || 0));
+        up('cask', 70 + (s.ck.every((c) => c) ? 40 : 0));
+        up('tray', 60); up('hall', 55 + (rpt.lost || 0) * 8); up('ware', 30 + (rpt.served > 18 ? 25 : 0));
+        up('room', 22 + full * 14 + hab.care * 8); up('oven', 25); up('kettle', 30);
+        if (left > 5) up('plots', 15); if (left > 4) up('kiln', 10);
+        // 방 종류: 묵을 만한 손님의 바람 × 값
+        const e = EV[s.evN], wish = { dorm: 0, twin: 0, single: 0 }; for (const g of GUEST) if (g.rm && (g.rep <= lvl)) wish[g.rm] += g.room * g.sw[ssnOf(s, s.day + 1)] * (e && e.mix && e.mix[g.id] ? 1 + e.mix[g.id] : 1);
+        const val = (kind, n) => { const K = RM[kind], dem = (wish[kind] + (kind === 'dorm' ? 0.3 * wish.twin : kind === 'twin' ? 0.7 * wish.single + 0.2 * wish.dorm : 0)) * 1.6; return Math.min(K.cap, dem / n) * K.p; };
+        s.rooms.forEach((cur, i) => { for (const K of ROOM) if (K.id !== cur && K.rep <= lvl) { const n = s.rooms.filter((x) => x === K.id).length + 1; const gain = val(K.id, n) - val(cur, s.rooms.filter((x) => x === cur).length); if (gain > 0) add({ k: 'room', i, kind: K.id }, K.cost, gain * Math.min(6, left) * 0.8); } });
+        for (const D of DECO) if (!D.reg && !s.deco.includes(D.id) && D.rep <= lvl) add({ k: 'deco', id: D.id }, D.p, (D.c * 9 + D.a * 8 + (D.glow ? 6 : 0)) * (1 + Math.min(1, left / 6)) - D.p * 0.15);
+        const hire = (id, v, wage) => { if (!s.staff.includes(id) && SF[id].rep <= lvl && left > 1) opts.push({ a: { k: 'hire', id }, p: 0, v: v * jit(), wage }); };
+        hire('scullion', s.n <= 2 ? 40 : 20, 5); hire('hand', 30, 7); hire('cookhand', lvl >= 3 ? 25 : 8, 8);
+        hire('bouncer', 8 + (rpt.brawl || 0) * 34 + (rpt.runLost || 0) * 12, 9);
+      }
+      opts.sort((a, b) => b.v / Math.max(30, b.p || 30) - a.v / Math.max(30, a.p || 30));
+      let n = 0; const roomed = {};
+      for (const o of opts) {
+        if (n >= (lv === 1 ? 3 : 4)) break;
+        if (o.v <= 0) continue;
+        if (o.a.k === 'room' && (roomed[o.a.i] || o.v < 12)) continue;
+        if (o.wage) { if (o.v < 14 || s.money < keep + o.wage * 3) continue; }
+        else if (s.money - o.p < keep) continue;
+        if (lv === 1 && R() < 0.2) continue;
+        if (tryA(o.a)) { n++; if (o.a.k === 'room') roomed[o.a.i] = 1; }
+      }
+      // 식탁 자리: 자리 편안함 − 일하는 거리. 몇 군데 옮겨 보고 뚜렷이 나아질 때만
+      if (left > 0) {
+        const crowd = (tb) => { let v = 0; for (let i = 0; i < tb.length; i++) for (let j = i + 1; j < tb.length; j++) if (!tb[i].bar && !tb[j].bar) { const d = Math.hypot(tb[i].x - tb[j].x, tb[i].z - tb[j].z); if (d < 3.2) v += (3.2 - d) * 7; } return v; };   // 식탁끼리 붙으면 다니기 · 보기 나쁨
+        const score = () => { const L_ = layout(s); return L_.seats.reduce((a, q) => a + q.c, 0) * 0.5 - L_.tbs.reduce((a, t) => a + (t.bar ? 0 : Math.hypot(t.x - 8, t.z - 2) * t.seats.length), 0) * 0.55 - crowd(L_.tbs); };
+        let cur = score(); const tries = lv === 1 ? 7 : lv === 2 ? 11 : 20;
+        for (let k = 0; k < tries; k++) {
+          const i = Math.floor(R() * s.tb.length), o = s.tb[i], near = R() < 0.4 + hab.care * 0.3;
+          const x = near ? 3 + R() * 3 : o[0] + (R() - 0.5) * 5, z = near ? 6 + R() * 4 : o[1] + (R() - 0.5) * 4, a = { k: 'tb', i, x: Math.round(x * 2) / 2, z: Math.round(z * 2) / 2, r: Math.floor(R() * 4) };
+          if (canPlace(s, 'tb', i, a.x, a.z, a.r)) continue;
+          const old = s.tb[i]; mg(s, -1, a); const v = score() * (lv === 1 ? jit() : 1);
+          if (v > cur + 1.5) { cur = v; acts.push(a); } else s.tb[i] = old;
+        }
+      }
+    }
+    return acts;
+  }
+
+  /* ======================= 결과 · 도움말 ======================= */
+  function result(s0) {
+    if (!s0 || s0.ph !== 'done') return null;
+    const s = upgrade(s0), lv = lvOf(s.xp), ok = lv >= s.goal, T = s.tot;
+    const net = T.inc + T.tip + T.room - T.cost;
+    const best = s.hist.reduce((b, h) => (h[1] > b[1] ? h : b), [0, 0]);
+    const friends = REG.filter((r) => s.reg[r.id].f >= 3).map((r) => r.nm);
+    return {
+      winners: ok ? [...Array(s.n).keys()] : [],
+      title: ok ? '목표 달성 · ' + LEVELS[lv - 1].nm : '영업 마감 · ' + LEVELS[lv - 1].nm,
+      text: s.days + '일 영업 · 목표 명성 ' + s.goal + '단계(' + LEVELS[s.goal - 1].nm + ')' + (ok ? ' 달성' : ' 미달') + '\n남은 은화 ' + s.money + ' · 받은 손님 ' + T.g + '명 · 놓친 손님 ' + T.lost + '명',
+      highlights: [
+        '명성 ' + lv + '단계 「' + LEVELS[lv - 1].nm + '」 · 명성 점수 ' + s.xp,
+        '가장 잘된 날 · ' + best[0] + '일째 수입 ' + best[1],
+        '꽉 찬 잔 ' + T.full + ' · 알맞은 구이 ' + T.perf + ' · 건배 ' + T.toast + '번',
+        friends.length ? '가까워진 단골 · ' + friends.join(' · ') : '의뢰 성공 ' + T.quest + '건 · 구한 부상자 ' + T.save + '명',
+        T.brawl ? '싸움 ' + T.brawl + '번' : '싸움 없이 마감',
+      ],
+      stats: [
+        { label: '내준 술 · 음식', values: T.srv.map((v) => String(v)) },
+        { label: '영업 매출', value: String(T.inc) }, { label: '팁', value: String(T.tip) }, { label: '방값', value: String(T.room) },
+        { label: '쓴 돈', value: String(T.cost) }, { label: '순이익', value: String(net) },
+      ],
+    };
+  }
+  const PH_NM = { morn: '아침 준비', svc: '저녁 영업', night: '밤 결산', done: '마감' };
+  function hint(st0, seat) {
+    if (!st0) return null;
+    const st = upgrade(st0), lv = lvOf(st.xp), out = [st.day + '일째 · ' + SEASONS[ssnOf(st)].nm + ' · ' + PH_NM[st.ph] + ' · 명성 ' + lv + '단계(' + LEVELS[lv - 1].nm + ')'];
+    if (st.ev && EV[st.ev]) out.push('오늘 사건: ' + EV[st.ev].nm + ' — ' + EV[st.ev].d);
+    if (st.ph === 'morn') {
+      out.push('남은 일손 ' + st.lab + ' · 은화 ' + st.money + ' · 예상 손님 약 ' + expGuests(st) + '명 · 장작 ' + (st.inv.wood || 0));
+      const tap = st.ck.filter(cReady).map((c) => DR[c.r].nm + ' ' + c.sv + '잔').join(' · ');
+      out.push('꼭지 단 술: ' + (tap || '없음 — 오늘 밤 팔 술이 없음'));
+      out.push('요리 몫: ' + (DISH.filter((d) => dishStock(st, d.id)).map((d) => d.nm + ' ' + dishStock(st, d.id)).join(' · ') || '없음 — 주방에서 밑준비'));
+      out.push('차림표에서 품목마다 값을 정함. 다 되면 「영업 시작」, 막히면 「맡기기」.');
+    } else if (st.ph === 'svc') {
+      out.push('술통에서 쓰기를 누르고 있다가 잔이 거의 찼을 때 떼면 꽉 찬 잔. 짧게 누르면 알아서 따름.');
+      out.push('화덕은 다 익은 직후 5초 안에 꺼내야 알맞은 구이. 난로는 장작을 넣어 불을 지킴.');
+      out.push('소란은 말로 달래거나 술 한 잔 대접. 쓰러진 모험가에게는 약초술 · 수프 · 스튜.');
+      out.push('값을 안 내고 달아나는 손님은 따라가 닿은 자리에서 쓰기.');
+    } else if (st.ph === 'night') {
+      const r = st.rpt; if (r) out.push('오늘 손님 ' + r.served + '명 · 순이익 ' + r.net + ' · 묵은 손님 ' + r.rooms + '/' + r.beds);
+      out.push(st.board.length ? '의뢰 게시판 ' + st.board.length + '장 · 보낼 수 있는 단골 ' + questWho(st).length + '명' : '오늘 밤 게시판은 비어 있음');
+      out.push('확장 · 객실 · 꾸미기 · 일꾼 · 자리 배치를 마친 뒤 「다음 날로」.');
+      if (st.evN && EV[st.evN]) out.push('내일 사건: ' + EV[st.evN].nm);
+    }
+    void seat;
+    return out.slice(0, 6);
+  }
+  const saveLabel = (s) => s.day + '일째 ' + PH_NM[s.ph] + ' · 은화 ' + s.money + ' · ' + LEVELS[lvOf(s.xp) - 1].nm;
+
+  /* ======================= 아이콘 (SVG, 이모지 없음) ======================= */
+  const svgW = (inner, sz) => '<svg viewBox="0 0 56 56" width="' + (sz || 28) + '" height="' + (sz || 28) + '">' + inner + '</svg>';
+  const IC = {
+    mug: (c) => '<path d="M14 14h22v28a4 4 0 0 1-4 4H18a4 4 0 0 1-4-4z" fill="#6b4a2c"/><rect x="16" y="18" width="18" height="24" rx="2" fill="' + c + '"/><path d="M36 20h5a5 5 0 0 1 5 5v6a5 5 0 0 1-5 5h-5" fill="none" stroke="#6b4a2c" stroke-width="4"/><rect x="13" y="12" width="24" height="5" rx="2" fill="#efe6cf"/><path d="M14 22h22M14 34h22" stroke="#3d2a18" stroke-width="2"/>',
+    dish: (c) => '<ellipse cx="28" cy="36" rx="22" ry="9" fill="#d9cfb8"/><ellipse cx="28" cy="34" rx="16" ry="6" fill="#b9ae97"/><ellipse cx="28" cy="31" rx="12" ry="7" fill="' + c + '"/><ellipse cx="24" cy="29" rx="4" ry="2" fill="#fff" opacity=".25"/>',
+    sack: (c) => '<path d="M18 16q10 -6 20 0l4 26q-14 8 -28 0z" fill="' + c + '"/><path d="M20 16q8 4 16 0" stroke="#4a3520" stroke-width="3" fill="none"/>',
+    sprout: (c) => '<path d="M28 46V26" stroke="#5c7a2e" stroke-width="4"/><path d="M28 30q-12 -2 -14 -14q12 0 14 14zM28 26q12 -2 14 -14q-12 0 -14 14z" fill="' + c + '"/><rect x="12" y="44" width="32" height="6" rx="3" fill="#5a3f26"/>',
+    person: (c, hat) => '<circle cx="28" cy="17" r="7" fill="#c9a07c"/><path d="M16 50q0 -22 12 -24q12 2 12 24z" fill="' + c + '"/>' + ({ hood: '<path d="M19 20q0 -14 9 -14t9 14l-3 -2q-6 -8 -12 0z" fill="#6f6656"/>', brim: '<ellipse cx="28" cy="12" rx="13" ry="3" fill="#3b2c1c"/><rect x="21" y="5" width="14" height="7" rx="2" fill="#3b2c1c"/>', helm: '<path d="M20 16a8 8 0 0 1 16 0z" fill="#9aa0a6"/>', cap: '<path d="M20 14a8 7 0 0 1 16 0z" fill="#7a3b2b"/>', cowl: '<path d="M18 22q0 -16 10 -16t10 16l-4 -4q-6 -6 -12 0z" fill="#4a3826"/>', coif: '<path d="M19 18q0 -12 9 -12t9 12v6l-3 -2v-4q-6 -6 -12 0v4l-3 2z" fill="#8d9298"/>' }[hat] || ''),
+    deco: (c) => '<rect x="10" y="10" width="36" height="36" rx="3" fill="none" stroke="' + c + '" stroke-width="4"/><path d="M18 36l8 -10 6 7 4 -4 6 7" stroke="' + c + '" stroke-width="3" fill="none"/>',
+    tool: (c) => '<rect x="12" y="30" width="32" height="14" rx="2" fill="' + c + '"/><path d="M16 30V18h24v12" fill="none" stroke="' + c + '" stroke-width="4"/>',
+    staff: (c) => '<circle cx="28" cy="16" r="7" fill="#c9a07c"/><path d="M16 50q0 -22 12 -24q12 2 12 24z" fill="' + c + '"/><rect x="22" y="30" width="12" height="18" fill="#e8dcc0" opacity=".9"/>',
+    event: (c) => '<path d="M14 8h28v40l-14 -8 -14 8z" fill="' + c + '"/><path d="M20 18h16M20 26h16" stroke="#1d140c" stroke-width="3"/>',
+    star: (c) => '<path d="M28 6l6 14 15 1 -12 9 4 15 -13 -8 -13 8 4 -15 -12 -9 15 -1z" fill="' + c + '"/>',
+  };
+  const ING_COL = { barley: '#c8a85a', malt: '#9a6b30', hops: '#7c9a3a', honey: '#e0a52e', apple: '#b8432e', potato: '#a68350', onion: '#c9a173', meat: '#b55a4a', fish: '#7f95a0', flour: '#e9e1cc', cheese: '#e3c25a', herb: '#5f8a3a', wood: '#7a5230', venison: '#8a3f34', cavemush: '#cbb998', eel: '#4a5a52', frostberry: '#7fa6c4', emberspice: '#b8472a' };
+  /* 그림 아이콘: 게임 속 3D 모델을 찍은 도트 그림 — assets/tavern/ic/<이름>.png (tools/tavern/icons.py) */
+  const pic = (k, sz) => '<img class="tv-pic" src="assets/tavern/ic/' + k + '.png" width="' + (sz || 28) + '" height="' + (sz || 28) + '" alt="" draggable="false" style="object-fit:contain;image-rendering:pixelated;vertical-align:middle;flex:none">';
+  const ico = { drink: (id, sz) => pic('d_' + id, sz), dish: (id, sz) => pic('f_' + id, sz), ing: (k, sz) => pic('i_' + k, sz), misc: (k, sz) => pic(k, sz) };
+
+  /* ======================= 규칙 · 도감 ======================= */
+  const RULES = [
+    { h: '목표', p: ['가도의 낡은 여관을 함께 꾸려 정한 날 수 안에 목표 명성 단계에 오르면 모두 함께 이깁니다.', '맛보기 3일 → 2단계, 한 계절 7일 → 3단계, 두 계절 14일 → 4단계, 사계절 28일 → 6단계.', '1~4명이 각자 기기로 함께합니다(한 기기에 한 명). 빈자리는 AI 직원이 채우며, 손님 수는 자리 수에 맞추어 달라집니다.'] },
+    { h: '하루', p: ['아침 준비 — 장보기 · 양조 · 밑준비 · 텃밭 · 청소 · 차림표. 일손(4 + 자리마다 2 + 일꾼마다 1)을 나눠 씁니다. 장보기 · 거두기 · 차림표는 일손이 들지 않습니다.', '저녁 영업 — 17시부터 자정까지(약 3분) 손님을 받습니다. 모두가 직접 걸어 다니며 술을 따르고 음식을 내갑니다.', '밤 결산 — 수입 · 방값 · 품삯을 셈하고 확장 · 객실 · 꾸미기 · 일꾼을 들입니다. 의뢰 게시판도 밤에 열립니다. 내일 사건이 미리 알려집니다.', '모두 「영업 시작」 · 「다음 날로」를 누르면 넘어갑니다. 방장은 「지금 시작」으로 기다리지 않고 넘길 수 있습니다.'] },
+    { h: '양조 · 주방', p: ['보리를 건조대에 펼치면 다음 날 아침 맥아가 됩니다. 빈 발효통에 술을 담그면 정해진 날 수 뒤에 꼭지를 달고, 다 익은 뒤 이틀마다 품질이 한 단계 오릅니다(최대 +2).', '밑준비 한 번에 요리 6~8인분이 생깁니다. 남은 몫은 다음 날까지 쓰고, 이틀이 지나면 버립니다.', '스튜 · 수프는 솥에서, 빵과 치즈 · 타르트는 찬장에서 바로 담고, 생선 · 파이 · 구이는 화덕에 굽습니다.', '품질은 1~5단계입니다. 품질이 높을수록 값 · 팁 · 명성이 오릅니다.'] },
+    { h: '차림표', p: ['아침에 오늘 낼 술 · 요리를 고릅니다. 정하지 않으면 있는 것을 모두 보통 값으로 냅니다.', '값은 싸게(×0.8) · 보통 · 비싸게(×1.25). 싸면 손님이 더 흡족해하고 비싸면 덜 흡족해합니다. 까다로운 손님(기사 · 학자 · 사절)은 품질 4 이상이면 비싼 값을 탓하지 않습니다.', '좋아하는 것이 차림표에 하나도 없는 손님은 처음부터 조금 서운해합니다.'] },
+    { h: '따르기 · 굽기', p: ['술통에서 쓰기를 누르고 있으면 잔이 찹니다. 거의 찼을 때(0.86~1.0) 떼면 「꽉 찬 잔」으로 품질이 1 오릅니다. 덜 찬 잔(0.6 미만)은 품질이 1 내려가고, 넘치면 술을 쏟고 통에서 한 잔이 더 줄어듭니다.', '짧게 누르면 알아서 보통 잔으로 따릅니다. 손해는 없습니다.', '화덕은 다 익은 뒤 5초 안에 꺼내면 「알맞은 구이」로 품질 +1, 14초까지는 보통, 그 뒤로는 겉이 타서 품질 −1, 26초가 지나면 숯이 됩니다.'] },
+    { h: '저녁 영업', p: ['손님이 앉으면 머리 위에 주문 그림과 기다림 고리가 뜹니다. 고리가 다 닳으면 화를 내고 떠납니다.', '술통에서 따르기(깨끗한 잔 필요) → 손님 식탁에서 내주기. 음식도 같습니다(깨끗한 접시 필요). 한 번에 둘(쟁반이면 셋)까지 듭니다.', '손님이 떠난 식탁의 빈 그릇은 설거지통에 넣고 씻으면 잔 · 접시가 돌아옵니다. 쏟은 술은 닦습니다.', '소란 손님은 16초 안에 달래야 합니다. 말로 달래면 68%, 들고 있는 술을 한 잔 대접하면 95%로 가라앉습니다. 내버려 두면 싸움이 나서 의자가 부서지고 손님이 떠납니다.'] },
+    { h: '난로 · 흥', p: ['난로 불은 영업 내내 줄어듭니다. 난로에서 쓰면 장작 하나로 불이 50 오릅니다. 장작은 아침 장터에서 삽니다.', '불이 30 아래면 홀이 어두워지고, 편안함이 6 내려가며 손님이 더 빨리 지칩니다. 겨울에는 불이 빨리 줄어듭니다.', '빨리 내주기 · 꽉 찬 잔 · 알맞은 구이 · 건배가 흥을 올리고, 화나 떠난 손님과 싸움이 흥을 깎습니다.', '흥이 70에 닿으면 45 아래로 식을 때까지 「흥겨운 밤」입니다. 팁이 1.25배가 되고 한 잔 더 시키는 손님과 소란이 함께 늘어납니다.'] },
+    { h: '영업 중의 일', p: ['하루에 한 번에서 세 번, 다음 가운데 하나가 벌어집니다.', '건배 제의 — 한 식탁이 같은 술을 한꺼번에 시킵니다. 22초 안에 모두 내주면 흥 +20 · 명성 +3.', '부상당한 모험가 — 문가에 쓰러집니다. 45초 안에 약초술 · 수프 · 스튜 가운데 하나를 가져다주면 명성 +6, 단골이면 친분 +2. 못 하면 명성 −2.', '무전취식 — 다 먹은 손님이 문으로 달아납니다. 따라가 닿은 자리에서 쓰면 값을 받고 명성이 1 오릅니다. 문지기가 있으면 절반은 문에서 막습니다.'] },
+    { h: '자리 배치', p: ['아침과 밤에 식탁 · 바닥 꾸미기를 옮기고 돌릴 수 있습니다. 벽 · 들보 꾸미기는 정해진 칸에 겁니다. 칸이 모자라면 보관하며, 보관한 것은 효과가 없습니다.', '문에서 모든 자리와 작업대까지 길이 이어져야 놓을 수 있습니다.', '난로 가까운 자리(겨울에는 두 배) · 빛나는 꾸미기 곁은 편안하고, 문가와 부엌 연기 곁은 불편합니다. 자리 편안함은 그 자리 손님의 기다림과 흡족함에 들어갑니다.'] },
+    { h: '객실 · 명성', p: ['방은 한 칸에서 시작해 네 칸까지 엽니다. 칸마다 합숙방(3명 · 5) · 두 사람 방(2명 · 14) · 독실(1명 · 34)을 고릅니다.', '손님마다 바라는 방이 다릅니다. 한 단계 아래 방이면 방값의 0.7배만 내고 덜 흡족해하며, 기사 · 사절은 합숙방에 묵지 않습니다.', '흡족한 손님마다 명성이 오르고 화난 손님은 깎습니다. 저녁 영업의 명성은 자리 수에 맞춰 환산합니다(혼자 ×1.32 · 둘 ×1 · 셋 ×0.84 · 넷 ×0.8). 명성 단계가 오르면 새 술 · 요리 · 손님 · 확장이 열립니다.', '편안함은 기다림을 늘리고 방값 · 팁을 올립니다. 분위기는 손님 수와 팁을 늘립니다. 청결이 50 아래면 손님이 줄고 불만이 늡니다.'] },
+    { h: '단골 · 의뢰', p: ['모험가 단골 여덟이 저녁마다 한두 명씩 들릅니다. 좋아하는 술이나 요리를 품질 3 이상으로 내면 친분이 1 오릅니다(하루 한 번, 최대 4).', '친분 1부터 의뢰를 맡길 수 있고, 3이면 여관에 늘 도움을 주며, 4가 되면 기념품을 맡깁니다.', '밤마다 의뢰 게시판에 두세 장이 붙습니다. 단골 한두 명에게 도시락 두 몫(남은 술 · 요리)을 들려 보냅니다. 성공률은 보내기 전에 보입니다.', '정한 날 아침에 돌아옵니다. 성공하면 은화 · 명성 · 희귀 재료를, 간신히 마치면 절반을 가져옵니다. 실패하면 이틀 동안 여관 방에 앓아눕습니다.', '희귀 재료를 처음 얻으면 그 재료로 만드는 특선 조리법이 열립니다. 이번 판에서만 이어집니다.'] },
+    { h: '계절 · 사건', p: SEASONS.map((s) => s.nm + ' — ' + s.d).concat(['밤마다 다음 날 사건이 정해질 수 있습니다: ' + EVENT.map((e) => e.nm).join(' · ') + '.']) },
+    { h: '조작', p: ['폰: 왼쪽 아래를 누른 채 끌면 이동 막대가 생겨 걷습니다. 오른쪽 아래 큰 버튼은 가까운 것 쓰기(술통에서는 누르고 있기), 작은 버튼은 든 것 버리기입니다.', '「눌러서 걷기」: 바닥이나 식탁 · 술통 · 화덕을 누르면 걸어가서 바로 씁니다. 설정 화면 「휴대폰 이동(이 기기)」에서 고릅니다.', 'PC: WASD 걷기 · E(또는 Space) 쓰기 · Q 버리기 · 마우스 클릭으로 걸어가 쓰기. 게임패드: 왼쪽 스틱 · A 쓰기 · X 버리기. 키는 「⌨ 조작 설정」에서 바꿉니다.'] },
+    { h: 'AI 직원', p: ['AI 난이도는 자리마다 쉬움 · 보통 · 어려움. 쉬움은 굼뜨고 엉뚱한 일을 먼저 하며, 어려움은 급한 주문부터 묶어서 나르고 잔을 잘 채웁니다.', '직원마다 버릇(바 · 주방 · 청소 · 난로 선호, 대담함)이 다릅니다. 사람이 없으면 아침 · 밤 관리도 AI가 맡습니다.', '사람이 있으면 관리는 사람이 하고, 「맡기기」를 누르면 그날 준비를 AI가 대신 짭니다.'] },
+    { h: '그래픽 · 저장', p: ['설정 화면 「그래픽 품질(이 기기)」: 낮음(폰 기본) · 보통 · 높음. 끊기면 낮음으로 둡니다.', '「휴대폰 이동(이 기기)」: 이동 막대(기본) · 눌러서 걷기.', '저장 · 이어하기를 지원합니다. 영업 중에 저장한 판은 그날 저녁 영업 처음부터 다시 시작합니다. 예전 판은 침대를 방으로 바꾸어 이어집니다.'] },
+    { h: '만든 사람', p: ['여관 · 가구 · 사람은 블록벤치 모델, 불 · 김 · 술 튐 같은 효과는 pixelfx(MIT)로 만들었습니다. 효과음 · 음악은 앱 합성음입니다.', '술 · 요리 · 재료 · 인물 아이콘은 게임 속 3D 모델을 찍은 그림입니다(내려받은 모델 · 그림 없음).', '3D 엔진: three.js (MIT). 출처: app/assets/tavern/CREDITS.txt', '체계 참고: 여관 경영 시뮬레이션 장르(양조 · 요리 · 영업 · 객실). 이름 · 그림 · 글은 이 게임만의 것입니다.'] },
+  ];
+  const WAY_NM = { floor: '바닥', wall: '벽', beam: '들보', seat: '의자' };
+  function codexData() {
+    const r = (icon, name, tag, desc) => ({ icon: /^<img/.test(icon) ? icon : svgW(icon), name, tag, desc });
+    const eff = (d) => (d.c ? '편안함 +' + d.c : '') + (d.c && d.a ? ' · ' : '') + (d.a ? '분위기 +' + d.a : '') + (d.glow ? ' · 둘레 자리 편안함' : '');
+    const lvT = (d) => (d.sp ? '특선 · ' + ING[d.sp].nm : '명성 ' + d.rep + '단계');
+    return [
+      { h: '술', p: ['발효통에 담가 날 수가 지나면 꼭지를 답니다. 다 익은 뒤 이틀마다 품질 +1(최대 +2). 특선은 희귀 재료를 처음 얻을 때 열립니다.'], rows: DRINK.map((d) => r(ico.drink(d.id, 30), d.nm, lvT(d), fmtNeed(d.need) + ' · ' + d.days + '일 · ' + d.sv + '잔 · 한 잔 ' + d.p + ' · ' + d.d)) },
+      { h: '요리', p: ['밑준비 한 번에 나오는 몫과 값. 화덕 요리는 영업 중 굽는 시간이 듭니다.'], rows: DISH.map((d) => r(ico.dish(d.id, 30), d.nm, { pot: '솥', board: '찬장', oven: '화덕 ' + d.ck + '초' }[d.st] + ' · ' + lvT(d), fmtNeed(d.need) + ' · ' + d.n + '인분 · 한 접시 ' + d.p + ' · ' + d.d)) },
+      { h: '재료 · 작물', p: ['장터 기본 값(계절 · 사건에 따라 바뀜) · 텃밭 작물 · 의뢰로만 얻는 희귀 재료.'], rows: ING_IDS.map((k) => r(ico.ing(k, 30), ING[k].nm, '장터 ' + ING[k].p, '계절 값 ' + SEASONS.map((s, i) => s.nm + ' ×' + ING[k].sm[i]).join(' · '))).concat(CROP.map((c) => r(ico.ing(c.id, 30), c.nm + ' (텃밭)', '씨 ' + c.seed, c.days + '일(봄 기준) · ' + c.y + ' 거둠 · ' + c.d)), RARE_IDS.map((k) => r(ico.ing(k, 30), ING[k].nm, '희귀 · 의뢰', '여는 특선: ' + (DR[SPEC_OF[k]] || DS[SPEC_OF[k]]).nm + ' · 의뢰: ' + QUEST.filter((q) => q.rare === k).map((q) => q.nm).join(' · ')))) },
+      { h: '손님', p: ['명성 단계가 오르면 새 손님이 옵니다. 기다림은 편안함으로 늘어납니다.'], rows: GUEST.map((g) => r(pic('p_g_' + g.id, 34), g.nm, '명성 ' + g.rep + '단계', '기다림 ' + g.pat + '초 · 씀씀이 ×' + g.w + ' · 술 ' + Object.keys(g.dr).map((k) => DR[k].nm).join('/') + ' · 음식 ' + Object.keys(g.fd).map((k) => DS[k].nm).join('/') + (g.row ? ' · 소란 ' + Math.round(g.row * 100) + '%' : '') + (g.room ? ' · 묵음 ' + Math.round(g.room * 100) + '% (' + RM[g.rm].nm + ')' : '') + ' · ' + g.d)) },
+      { h: '단골', p: ['좋아하는 것을 품질 3 이상으로 내면 친분 +1. 1 의뢰 · 3 여관에 늘 도움 · 4 기념품.'], rows: REG.map((g) => r(pic('p_r_' + g.id, 34), g.nm, '명성 ' + g.rep + '단계 · ' + g.sk.map((s) => SKILL[s]).join('/'), g.job + ' · 좋아하는 것 ' + DR[g.dr].nm + '/' + DS[g.fd].nm + ' · 친분 3 ' + g.perk + ' · 기념품 ' + DC[g.gift].nm + ' · ' + g.d)) },
+      { h: '의뢰', p: ['필요한 장기를 갖춘 단골을 보낼수록, 친분이 깊을수록 성공률이 오릅니다.'], rows: QUEST.map((q) => r(IC.event(['', '#6d7a4a', '#8a7a3a', '#a06a34', '#8c3a2c', '#5a2a3a'][q.risk]), q.nm, '위험 ' + q.risk + ' · ' + q.days + '일 · 명성 ' + q.rep + '단계', q.at + ' · 장기 ' + q.sk.map((s) => SKILL[s]).join('/') + ' · 은화 ' + q.money + ' · 명성 ' + q.xp + (q.rare ? ' · ' + ING[q.rare].nm + ' ' + q.rn : '') + ' · ' + q.why)) },
+      { h: '꾸미기', p: ['놓여 있는 동안 판 끝까지 효과. 편안함 1당 기다림 · 방값 · 팁이 조금씩 오르고, 분위기 1당 손님 수 약 2% 증가. 기념품은 단골에게서만 받습니다.'], rows: DECO.map((d) => r(pic('deco_' + d.id, 34), d.nm, WAY_NM[d.way] + (d.way === 'floor' ? ' ' + d.w + '×' + d.dp + 'm' : '') + ' · ' + (d.reg ? '기념품' : '은화 ' + d.p + ' · 명성 ' + d.rep), eff(d) + ' · ' + d.d)) },
+      { h: '확장 · 객실 · 일꾼', p: ['밤 결산에서 들입니다. 일꾼은 밤마다 품삯을 받습니다.'], rows: UPG.map((u) => r(pic('u_' + u.id, 34), u.nm, u.lv.length + '단계', u.lv.map((l, i) => (i + 1) + '단계 은화 ' + l.p + (l.rep > 1 ? '(명성 ' + l.rep + ')' : '') + (l.d ? ' ' + l.d : '')).join(' · ') + (u.d ? ' · ' + u.d : ''))).concat(ROOM.map((k) => r(pic('u_room', 34), k.nm, k.cap + '명 · 방값 ' + k.p, '바꾸는 값 은화 ' + k.cost + (k.rep > 1 ? ' · 명성 ' + k.rep + '단계부터' : '') + ' · ' + k.d)), STAFF.map((s) => r(pic('p_k_' + s.id, 34), s.nm, '품삯 ' + s.wage + ' · 명성 ' + s.rep, s.d))) },
+      { h: '사건', p: ['밤마다 약 40% 확률로 다음 날 사건이 정해집니다(계절별 가중).'], rows: EVENT.map((e) => r(IC.event('#8c3a2c'), e.nm, '봄 ' + e.w[0] + ' · 여름 ' + e.w[1] + ' · 가을 ' + e.w[2] + ' · 겨울 ' + e.w[3], e.d)) },
+      { h: '명성 단계', p: ['흡족한 손님 1명당 명성 1~4점, 화나서 떠난 손님 −3점.'], rows: LEVELS.map((l, i) => r(pic('fame', 34), (i + 1) + '단계 · ' + l.nm, '명성 ' + l.xp, '여는 것: ' + ([].concat(DRINK.filter((d) => !d.sp && d.rep === i + 1).map((d) => d.nm), DISH.filter((d) => !d.sp && d.rep === i + 1).map((d) => d.nm), GUEST.filter((g) => g.rep === i + 1).map((g) => g.nm), REG.filter((g) => g.rep === i + 1).map((g) => '단골 ' + g.nm)).join(' · ') || '최고 단계'))) },
+    ];
+  }
+
+  /* ======================= 표지 (640×360) ======================= */
+  function preview(cv) {
+    const g = cv.getContext('2d'), w = cv.width, h = cv.height, bar = () => {
+      const f = g.createLinearGradient(0, h * 0.62, 0, h); f.addColorStop(0, 'rgba(14,9,16,0)'); f.addColorStop(1, 'rgba(14,9,16,.88)'); g.fillStyle = f; g.fillRect(0, h * 0.62, w, h * 0.38);
+      g.fillStyle = '#f0e2c0'; g.textBaseline = 'middle'; g.font = '30px "Nanum Myeongjo","Noto Serif KR",Batang,serif'; g.fillText('여관 주인', 24, h - 32);
+      g.font = '14px "IBM Plex Sans KR",sans-serif'; g.fillStyle = 'rgba(240,226,192,.8)'; g.fillText('양조 · 요리 · 저녁 영업 · 단골과 의뢰 — 1~4명 협동', 170, h - 30);
+    };
+    const bg = g.createLinearGradient(0, 0, 0, h); bg.addColorStop(0, '#1d140e'); bg.addColorStop(1, '#4a2c1a'); g.fillStyle = bg; g.fillRect(0, 0, w, h); bar();
+    const im = new Image(); im.onload = () => { try { g.drawImage(im, 0, 0, w, h); bar(); } catch (e) {} }; im.src = 'assets/tavern/cover.webp';
+  }
+
+  /* ======================= 입구 화면 (3D 불러오기) ======================= */
+  const TIERS = [
+    { id: 'low', nm: '낮음', tip: '폰 권장 — 그림자 없음 · 불빛 줄임 · 굵은 도트', pr: 1, shadow: 0, aa: false, lights: 2 },
+    { id: 'mid', nm: '보통', tip: '창빛 그림자 · 불빛 보통', pr: 1.5, shadow: 1024, aa: true, lights: 4 },
+    { id: 'high', nm: '높음', tip: 'PC 권장 — 고운 그림자 · 촛불마다 불빛 · 깊이 흐림', pr: 2, shadow: 2048, aa: true, lights: 6 },
+  ];
+  const store = { get(k, d) { try { const v = localStorage.getItem('tavern.' + k); return v == null ? d : v; } catch (e) { return d; } }, set(k, v) { try { localStorage.setItem('tavern.' + k, v); } catch (e) {} } };
+  // 휴대폰 이동 방식(이 기기 설정 — 판 규칙과 무관, 온라인에서도 사람마다 따로): 기본 이동 막대
+  const MOVES = [['stick', '이동 막대'], ['tap', '눌러서 걷기']];
+  function touchOnly() { try { if (L && L.touchOnly) return !!L.touchOnly(); return typeof matchMedia === 'function' && matchMedia('(pointer:coarse)').matches; } catch (e) { return false; } }   // 갤럭시(S펜)는 any-pointer:fine도 true — 코어 판정(주 포인터·실제 터치)을 따른다
+  function gfxTier() { const v = store.get('gfx', ''); return TIERS.some((t) => t.id === v) ? v : (touchOnly() ? 'low' : 'mid'); }
+  const scripts = {};
+  function loadScript(src) {
+    if (!scripts[src]) scripts[src] = new Promise((ok, no) => {
+      const el = document.createElement('script'); el.src = src; el.async = true;
+      el.onload = () => ok(); el.onerror = () => { delete scripts[src]; no(new Error('불러오기 실패: ' + src)); };
+      document.head.appendChild(el);
+    });
+    return scripts[src];
+  }
+  function loadCore() {
+    // 차례대로: 효과 묶음 → three → 로직 → 화면 처리 → 모델 → 사람 → 장면 → 창 → 화면 묶기
+    const D = 'assets/tavern/', seq = [[() => G.PixelFX, 'assets/pixelfx/pixelfx.js'], [() => G.THREE, 'assets/hyperrace/lib/three.min.js'], [() => API.sim, D + 'sim.js'], [() => G.TAVERN_GFX, D + 'gfx.js'],
+      [() => G.TAVERN_MODELS, D + 'models.js'], [() => G.TAVERN_ACTORS, D + 'actors.js'], [() => G.TAVERN_WORLD, D + 'world.js'], [() => G.TAVERN_UI, D + 'ui.js'], [() => G.TAVERN_VIEW, D + 'view.js']];
+    return seq.reduce((p, [has, src]) => p.then(() => (has() ? null : loadScript(src))), Promise.resolve());
+  }
+  function webglOK() { try { const c = document.createElement('canvas'); return !!(c.getContext('webgl2') || c.getContext('webgl')); } catch (e) { return false; } }
+  const CONTROLS = [
+    { id: 'up', label: '앞으로', keys: ['KeyW', 'ArrowUp'], pad: ['ly-', 'up'] },
+    { id: 'down', label: '뒤로', keys: ['KeyS', 'ArrowDown'], pad: ['ly+', 'down'] },
+    { id: 'left', label: '왼쪽', keys: ['KeyA', 'ArrowLeft'], pad: ['lx-', 'left'] },
+    { id: 'right', label: '오른쪽', keys: ['KeyD', 'ArrowRight'], pad: ['lx+', 'right'] },
+    { id: 'use', label: '쓰기(따르기 · 담기 · 내주기 · 치우기)', keys: ['KeyE', 'Space'], pad: ['a'] },
+    { id: 'drop', label: '든 것 버리기', keys: ['KeyQ'], pad: ['x'] },
+    { id: 'panel', label: '관리 창 열기 · 닫기', keys: ['Tab'], pad: ['y'] },
+  ];
+
+  const API = { ID, SEASONS, ING, ING_IDS, RARE_IDS, ING_COL, DRINK, DISH, CROP, GUEST, DECO, UPG, STAFF, EVENT, LEVELS, LENS, REG, QUEST, ROOM, SKILL, DR, DS, CR, GU, DC, UP, SF, EV, RG, QS, RM, SPEC_OF, QM, MENU_P, MENU_NM, RES_NM, WAY_NM, HEADS, FAMEM, TIERS, IC, svgW, ico, pic, GRID: { CS, GX, GZ, WX, WZ }, TABLES, BAR, DOOR, STAIRS, INJ, WALLS, BEAMS, PILE, cellOf, cid, cellAt, tHalf, tSeats, dSize, layout, seatComfort, snap, canPlace, canHang, findSpot, pathsOk, boxD, tableN,
+    clamp, prng, pickW, lvOf, ssnOf, upLv, caskCap, plotCap, kilnCap, ovenCap, carryCap, bedCap, roomPrice, mugCap, plateCap, labMax, placed, comfort, ambience, knows, unlockedD, unlockedF, menuOf, hasPerk,
+    price, cQ, cReady, dishStock, expGuests, init, upgrade, mg, why, startSvc, endSvc, nextDay, plan, habitsOf, demandMix, rollBoard, questOdds, questWho, questText, packable, result, hint, saveLabel, fmtNeed, hasNeed, needCost, store, gfxTier, touchOnly, MOVES, PH_NM };
+
+  function mount(root, api) {
+    const h = L.h;
+    let view = null, dead = false, last = null, lastPrev = null;
+    const box = h('div', { style: { position: 'absolute', inset: '0', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '12px', background: 'radial-gradient(circle at 50% 42%,#3b2616,#120c08)', color: '#efe2c4', zIndex: 5, textAlign: 'center', padding: '16px' } });
+    const t1 = h('div', { style: { fontFamily: '"Nanum Myeongjo","Noto Serif KR",Batang,serif', fontSize: '28px', letterSpacing: '2px' }, text: '여관 주인' });
+    const t2 = h('div', { style: { fontSize: '13px', opacity: '.75' }, text: '여관 문을 여는 중' });
+    const bar = h('div', { style: { width: '220px', height: '5px', borderRadius: '3px', background: 'rgba(255,240,210,.12)', overflow: 'hidden' } }, h('div', { style: { width: '8%', height: '100%', background: '#c9963f', transition: 'width .2s' } }));
+    box.append(t1, t2, bar);
+    root.append(box);
+    const prog = (f, txt) => { if (bar.firstChild) bar.firstChild.style.width = Math.round(clamp(f, 0.05, 1) * 100) + '%'; if (txt) t2.textContent = txt; };
+    if (!webglOK()) prog(1, '이 기기(브라우저)에서는 3D 그래픽(WebGL)을 켤 수 없습니다.');
+    else loadCore().then(() => {
+      if (dead) return;
+      prog(0.5, '홀 정리 중');
+      view = G.TAVERN_VIEW.mount(root, api, API, { progress: prog, ready() { box.remove(); } });
+      if (last) view.update(last, lastPrev);
+    }).catch((e) => { prog(1, '3D 파일을 불러오지 못했습니다. (' + (e && e.message || e) + ')'); });
+    const out = {
+      update(s, p) {
+        if (s && !(s.v >= 2)) { s = upgrade(s); if (!api.online || api.isHost) { const up = s; setTimeout(() => { if (!dead && last === up) api.setState(up); }, 0); } }   // 옛 저장판
+        if (p && !(p.v >= 2)) p = upgrade(p);
+        last = s; lastPrev = p; if (view) view.update(s, p);
+      },
+      destroy() { dead = true; if (view) view.destroy(); box.remove(); },
+      pause() { if (view && view.pause) view.pause(); },
+      resume() { if (view && view.resume) view.resume(); },
+      saveState() { return api.online && !api.isHost ? false : { v: 1 }; },
+      loadState() {},
+    };
+    return out;
+  }
+
+  const ICON = '<path d="M10 8h36" stroke="currentColor" stroke-width="3"/><path d="M16 8v6M40 8v6" stroke="currentColor" stroke-width="2"/><rect x="10" y="14" width="36" height="24" rx="3" fill="currentColor"/><path d="M20 20h11v12a2 2 0 0 1-2 2h-7a2 2 0 0 1-2-2z" fill="#000" opacity=".55"/><path d="M31 23h3a3 3 0 0 1 3 3v2a3 3 0 0 1-3 3h-3" fill="none" stroke="#000" stroke-width="2" opacity=".55"/><path d="M14 44h28M18 44v6M38 44v6" stroke="currentColor" stroke-width="3"/>';
+
+  if (L) L.register({
+    id: ID, name: '여관 주인', tag: '협동 여관 경영', cat: '협동', icon: ICON, tint: '#3a2412', coop: true,
+    blurb: '가도의 낡은 여관을 1~4명이 함께 꾸립니다. 아침에는 술을 빚고 밑준비를 하고 차림표를 정하며, 저녁에는 직접 걸어 다니며 잔을 채우고 구이를 내고 난로를 지킵니다. 밤에는 홀을 꾸미고, 가까워진 모험가 단골을 의뢰에 보냅니다.',
+    time: '10–60분', landscape: true, realtime: true, aiDelay: 0, mood: 'folk', ambient: 'lounge', sidePanel: false, save: true, saveLabel,
+    minPlayers: 1, maxPlayers: 4, defaultPlayers: 2,
+    options: [
+      { id: 'len', label: '영업 기간', tip: '정한 날 수 안에 목표 명성 단계에 오르면 승리. 3일 2단계 · 7일 3단계 · 14일 4단계 · 28일 6단계.', choices: Object.keys(LENS).map((k) => ({ v: k, label: LENS[k].nm, tip: '목표 명성 ' + LENS[k].goal + '단계 「' + LEVELS[LENS[k].goal - 1].nm + '」' })), def: 'd7' },
+      { id: 'ssn', label: '시작 계절', tip: '7일마다 다음 계절로 넘어갑니다.', choices: [{ v: 'rnd', label: '무작위' }].concat(SEASONS.map((s) => ({ v: s.id, label: s.nm, tip: s.d }))), def: 'rnd' },
+    ],
+    setupExtra(opts, ctx) {
+      const h = L.h, wrap = h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center', margin: '6px 0' } });
+      const draw = () => {
+        wrap.innerHTML = '';
+        const line = (label) => { const r = h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center', width: '100%' } }); r.append(h('span', { class: 'muted', style: { fontSize: '13px', margin: '4px 2px 0', width: '100%' }, text: label })); wrap.append(r); return r; };
+        const g = line('그래픽 품질(이 기기)');
+        for (const t of TIERS) g.append(h('button', { class: 'btn sm' + (gfxTier() === t.id ? ' primary' : ''), title: t.tip, style: { minHeight: '44px' }, text: t.nm, onclick() { store.set('gfx', t.id); draw(); } }));
+        const mv = line('휴대폰 이동(이 기기)'), cur = store.get('move', 'stick') === 'tap' ? 'tap' : 'stick';
+        for (const [k, nm] of MOVES) mv.append(h('button', { class: 'btn sm' + (cur === k ? ' primary' : ''), title: k === 'stick' ? '왼쪽 아래를 누른 채 끌어 걷기' : '바닥 · 술통 · 식탁을 눌러 걸어가기', style: { minHeight: '44px' }, text: nm, onclick() { store.set('move', k); draw(); } }));
+      };
+      draw(); void ctx;
+      return wrap;
+    },
+    controls: CONTROLS,
+    quick: ['아침: 장보기 · 양조 · 밑준비 · 차림표에 일손과 은화를 나눠 씀', '저녁(약 3분): 잔은 누르고 있다가 거의 찼을 때 떼고, 구이는 다 익은 직후 꺼냄', '난로에 장작을 넣어 불을 지키고, 빨리 내주어 흥을 올림', '밤: 객실 · 꾸미기 · 자리 배치, 친해진 단골을 의뢰에 보냄', '정한 날 수 안에 목표 명성 단계에 오르면 모두 승리'],
+    rules: RULES,
+    tutorial: [
+      { text: '아침 준비 창입니다. 위쪽 갈래에서 장터 · 양조 · 주방 · 텃밭 · 차림표를 고릅니다. 일을 하나 할 때마다 일손이 듭니다.', sel: '.tv-tabs' },
+      { text: '오늘 밤 팔 술(꼭지 단 통)과 요리 몫, 난로에 넣을 장작을 확인합니다. 모자라면 주방에서 밑준비를 합니다.', sel: '.tv-head' },
+      { text: '막히면 「맡기기」가 오늘 준비를 대신 짜 줍니다. 다 되면 「영업 시작」.', sel: '.tv-foot' },
+      { text: '영업 중 이동: 폰은 왼쪽 아래 이동 막대, PC는 WASD. 쓰기는 가까운 것에 닿습니다. 술통에서는 누르고 있다가 잔이 거의 찼을 때 떼면 꽉 찬 잔, 짧게 누르면 알아서 따릅니다.' },
+    ],
+    get codex() { return codexData(); },
+    preview, hint,
+    init,
+    actor: () => null,
+    apply() { throw new Error('realtime game: no turn actions'); },
+    ai: () => null,
+    result,
+    mount,
+    _t: API,
+  });
+  G.TAVERN = API;
+  if (typeof module === 'object' && module) module.exports = API;
+})();

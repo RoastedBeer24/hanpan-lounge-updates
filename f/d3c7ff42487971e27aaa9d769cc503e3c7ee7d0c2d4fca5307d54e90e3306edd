@@ -1,0 +1,392 @@
+/* 여관 주인 R2 — 3D 세계(홀 · 마당 · 객실 · 사람 · 물건 · 불빛 · 알갱이). window.TAVERN_WORLD
+   판 상태 st와 영업 세계 W를 읽어 그리기만 함(고치지 않음). 부르는 쪽: view.js
+   const w = TAVERN_WORLD.make(gfx, T, S, { low, seatCol(s) });  w.state(st) 상태가 바뀔 때 · w.tick(dt, ctx) 매 프레임 · w.fx([번호, 종류, x, z, v]) */
+(function () {
+  'use strict';
+  const G = typeof window !== 'undefined' ? window : globalThis;
+  const U = 1 / 16, PI = Math.PI, HP = PI / 2;
+  const clamp = (v, a, b) => (v < a ? a : v > b ? b : v), lerp = (a, b, t) => a + (b - a) * t;
+  /* 동작마다 1초에 가는 거리(m) — tools/tavern/people.py의 표와 같게 */
+  const PACE = { walk: 1.3, hurry: 2.7, run: 1.9, stairs: 0.65 };
+  /* 손님 하는 일 → 동작 */
+  const ACT = { queue: 'stand_queue', menu: 'sit_menu', wait: 'sit_wait', urge: 'sit_urge', eat: 'sit_eat', drink: 'sit_drink', talk: 'sit_talk', sing: 'sit_sing', clap: 'sit_clap', cheers: 'sit_cheers', raise: 'sit_raise', doze: 'sit_doze', rowdy: 'sit_rowdy', sneak: 'sit_sneak', up: 'stairs', run: 'run' };
+  const ONCE = { serve: 1, treat: 1, plate: 1, cook: 1, take: 1, clear: 1, stoke: 1, drop: 1, dump: 1, grab: 1 };
+  const LIFT = { drink: 1, sing: 1, cheers: 1, raise: 1 };   // 잔을 손에 듦
+  /* 침대 자리(방 원점 기준 m · 방향) — tools/tavern/props.py BEDS와 같게 */
+  const BEDS = { dorm: [[-1.45, 0.5, -0.5, 0], [0, 0.5, -0.5, 0], [1.45, 0.5, -0.5, 0]], twin: [[-1.2, 0.5, -0.5, 0], [1.2, 0.5, -0.5, 0]], single: [[-0.9, 0.5, -0.5, 0]] };
+  const ROOM = { x: (i) => 2.4 + 4.4 * i, y: 3.72, z: -1.8 };
+
+  function make(gfx, T, S, opt) {
+    const THREE = gfx.THREE, MS = G.TAVERN_MODELS.m, Q = gfx.Q, low = !!opt.low;
+    const scene = new THREE.Scene(); scene.background = new THREE.Color(0x0b0a14);
+    const AC = G.TAVERN_ACTORS.make(gfx);
+    const has = (n) => !!MS[n];
+
+    /* ----- 물건 뭉치(같은 모델은 한 번에 그림) ----- */
+    const M0 = new THREE.Matrix4(), M1 = new THREE.Matrix4(), q0 = new THREE.Quaternion(), e0 = new THREE.Euler(0, 0, 0, 'YXZ'), p0 = new THREE.Vector3(), s0 = new THREE.Vector3(), C0 = new THREE.Color(), WHITE = new THREE.Color(1, 1, 1);
+    const mtx = (x, y, z, ry, rx, rz, sx, sy, sz) => M0.compose(p0.set(x, y, z), q0.setFromEuler(e0.set(rx || 0, ry || 0, rz || 0)), s0.set(sx == null ? 1 : sx, sy == null ? (sx == null ? 1 : sx) : sy, sz == null ? (sx == null ? 1 : sx) : sz));
+    function Pool(cast) {
+      const m = {}; const g = new THREE.Group(); scene.add(g);
+      const grow = (name, n) => {
+        const o = m[name], im = new THREE.InstancedMesh(gfx.geo(name), gfx.mat, n); im.frustumCulled = false; im.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(n * 3).fill(1), 3);
+        im.instanceMatrix.setUsage(THREE.DynamicDrawUsage); if (Q.shadow) { im.castShadow = cast && !/^b_/.test(name); im.receiveShadow = !/^b_/.test(name); }
+        if (o) { im.instanceMatrix.array.set(o.im.instanceMatrix.array); im.instanceColor.array.set(o.im.instanceColor.array); g.remove(o.im); o.im.dispose(); }
+        g.add(im); m[name] = { im, n: o ? o.n : 0, cap: n };
+      };
+      return {
+        g, begin() { for (const k in m) m[k].n = 0; },
+        put(name, mat, col) {
+          if (!has(name)) return; if (!m[name]) grow(name, 8); else if (m[name].n >= m[name].cap) grow(name, m[name].cap * 2);
+          const o = m[name]; o.im.setMatrixAt(o.n, mat); (col || WHITE).toArray(o.im.instanceColor.array, o.n * 3); o.n++;
+        },
+        end() { for (const k in m) { const o = m[k]; o.im.count = o.n; o.im.visible = o.n > 0; if (o.n) { o.im.instanceMatrix.needsUpdate = true; o.im.instanceColor.needsUpdate = true; } } },
+        dispose() { for (const k in m) { g.remove(m[k].im); m[k].im.dispose(); delete m[k]; } scene.remove(g); },
+      };
+    }
+    const fixed = Pool(true), live = Pool(true);
+    const put = (n, x, y, z, ry, s, col) => live.put(n, mtx(x, y, z, ry, 0, 0, s), col);
+    const setp = (n, x, y, z, ry, s, col) => fixed.put(n, mtx(x, y, z, ry, 0, 0, s), col);
+
+    /* ----- 늘 있는 것 ----- */
+    const hall = gfx.mesh('hall'); scene.add(hall);
+    const addM = (n, x, y, z, ry, o) => { if (!has(n)) return null; const m = gfx.mesh(n, o); m.position.set(x || 0, y || 0, z || 0); m.rotation.y = ry || 0; scene.add(m); return m; };
+    addM('hallset');
+    const yard = addM('yard'), ground = addM('ground', 9, -0.42, 5, 0, { cast: false });
+
+    /* ----- 불꽃(도트 불 흉내: 아래에서 피어올라 식는 칸) ----- */
+    const FW = 24, FH = 30, NF = 3;   // 세 가지 세기
+    const fbuf = [], fcv = document.createElement('canvas'); fcv.width = FW * NF; fcv.height = FH;
+    const fctx = fcv.getContext('2d'), fimg = fctx.createImageData(FW * NF, FH), fpx = new Uint32Array(fimg.data.buffer);
+    const FPAL = [0, 0, 0xff101a5a, 0xff10309c, 0xff1048d0, 0xff1c70f0, 0xff309cff, 0xff58c8ff, 0xff90e8ff, 0xffd8fbff].map((c) => c >>> 0);
+    for (let i = 0; i < NF; i++) fbuf.push(new Float32Array(FW * FH));
+    const ftex = new THREE.CanvasTexture(fcv); ftex.magFilter = ftex.minFilter = THREE.NearestFilter; ftex.generateMipmaps = false; ftex.colorSpace = THREE.SRGBColorSpace;
+    let fT = 0;
+    function fireStep() {
+      for (let f = 0; f < NF; f++) {
+        const b = fbuf[f], H = [0.55, 0.8, 1.0][f];
+        for (let x = 0; x < FW; x++) { const d = Math.abs(x - FW / 2 + 0.5) / (FW / 2); b[(FH - 1) * FW + x] = d < 0.82 ? (0.75 + Math.random() * 0.45) * (1 - d * d * 0.5) : 0; }
+        for (let y = 0; y < FH - 1; y++) for (let x = 0; x < FW; x++) {
+          const sx = clamp(x + ((Math.random() * 3) | 0) - 1, 0, FW - 1), d = Math.abs(x - FW / 2 + 0.5) / (FW / 2), v = b[(y + 1) * FW + sx] - Math.random() * (0.055 + d * 0.075) / H; b[y * FW + x] = v > 0 ? v : 0;
+        }
+        for (let y = 0; y < FH; y++) for (let x = 0; x < FW; x++) { const v = b[y * FW + x]; fpx[y * FW * NF + f * FW + x] = FPAL[v < 0.14 ? 0 : clamp(1 + Math.floor(v * 8.6), 2, 9)]; }
+      }
+      fctx.putImageData(fimg, 0, 0); ftex.needsUpdate = true;
+    }
+    for (let i = 0; i < 40; i++) fireStep();
+    const flames = [];
+    function flame(x, y, z, w, h, lv) {
+      const g = new THREE.PlaneGeometry(w, h); g.translate(0, h / 2, 0); const uv = g.attributes.uv; for (let i = 0; i < 4; i++) uv.setX(i, (lv + uv.getX(i)) / NF);
+      const m = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ map: ftex, alphaTest: 0.5, toneMapped: false })); m.material.color.setScalar(1.35); m.position.set(x, y, z); m.userData = { lv, w }; scene.add(m); flames.push(m); return m;
+    }
+    const setFlame = (m, lv, k) => { if (m.userData.lv !== lv) { const uv = m.geometry.attributes.uv; for (let i = 0; i < 4; i++) uv.setX(i, uv.getX(i) + (lv - m.userData.lv) / NF); uv.needsUpdate = true; m.userData.lv = lv; } m.scale.set(1, k, 1); m.visible = k > 0.05; };
+    const fPot = flame(1.7, 0.16, 0.82, 0.95, 0.75, 1), fHearth = flame(0.62, 0.16, 8.2, 1.0, 1.15, 2), fHearth2 = flame(0.5, 0.16, 8.2, 0.7, 0.9, 1), fOven = flame(3.8, 0.88, 1.12, 0.5, 0.35, 0);
+
+    /* ----- 빛 ----- */
+    const hemi = new THREE.HemisphereLight(0x7a86b8, 0x5a4038, 1.2); scene.add(hemi);
+    const sun = new THREE.DirectionalLight(0x8c98d0, 0.8); sun.position.set(3, 17, 17); sun.target.position.set(9, 0, 4.5); scene.add(sun, sun.target);
+    if (Q.shadow) { sun.castShadow = true; sun.shadow.mapSize.set(Q.shadow, Q.shadow); const c = sun.shadow.camera; c.left = -15; c.right = 14; c.top = 11; c.bottom = -11; c.near = 4; c.far = 46; sun.shadow.bias = -0.0008; sun.shadow.normalBias = 0.03; }
+    const PL = []; for (let i = 0; i < Q.lights; i++) { const l = new THREE.PointLight(0xffb066, 0, 6, 1.6); l.position.set(9, 2, 5); scene.add(l); PL.push(l); }
+    let slots = [];   // {x,y,z,c,i,d,k: 'pot'|'hearth'|'lamp'|'cand'}
+    function planLights(cands) {
+      const fix = [{ k: 'pot', x: 1.7, y: 0.95, z: 1.45, c: 0xffa468, i: 5, d: 8 }, { k: 'hearth', x: 1.35, y: 0.95, z: 8.2, c: 0xffa066, i: 7.5, d: 12 }, { k: 'lamp', x: 9.5, y: 2.6, z: 1.6, c: 0xffc890, i: 3.6, d: 7.5 }, { k: 'lamp', x: 13.4, y: 3.1, z: 9.0, c: 0xffc890, i: 5.5, d: 9.5 }];
+      const c = cands.map((q) => ({ k: 'cand', x: q[0], y: q[1] + 0.75, z: q[2], c: q[3] || 0xffc48c, i: (q[4] || 3) * 0.5, d: 5.5, n: 1 }));
+      while (c.length > Math.max(0, PL.length - fix.length)) {   // 가까운 둘을 하나로
+        let bi = 0, bj = 1, bd = 1e9; for (let i = 0; i < c.length; i++) for (let j = i + 1; j < c.length; j++) { const d = Math.hypot(c[i].x - c[j].x, c[i].z - c[j].z); if (d < bd) { bd = d; bi = i; bj = j; } }
+        if (c.length < 2) break; const a = c[bi], b = c[bj], n = a.n + b.n; a.x = (a.x * a.n + b.x * b.n) / n; a.z = (a.z * a.n + b.z * b.n) / n; a.y = Math.max(a.y, b.y) + 0.35; a.i = (a.i + b.i) * 0.8; a.d = Math.min(9, a.d + 1.4); a.n = n; c.splice(bj, 1);
+      }
+      slots = fix.concat(c); PL.forEach((l, i) => { const s = slots[i]; if (s) { l.position.set(s.x, s.y, s.z); l.color.set(s.c); l.distance = s.d; } else l.intensity = 0; });
+    }
+    /* 창으로 드는 아침 빛줄기 */
+    const beams = [];
+    { const c = document.createElement('canvas'); c.width = 16; c.height = 32; const g = c.getContext('2d'), gr = g.createLinearGradient(0, 0, 0, 32); gr.addColorStop(0, 'rgba(255,236,196,.75)'); gr.addColorStop(1, 'rgba(255,236,196,0)'); g.fillStyle = gr; g.fillRect(1, 0, 14, 32); const tx = new THREE.CanvasTexture(c); tx.magFilter = THREE.NearestFilter;
+      const quad = (P) => { const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.Float32BufferAttribute(P.flat(), 3)); geo.setAttribute('uv', new THREE.Float32BufferAttribute([0, 1, 1, 1, 1, 0, 0, 0], 2)); geo.setIndex([0, 2, 1, 0, 3, 2]); const m = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ map: tx, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide, opacity: 0 })); m.renderOrder = 5; scene.add(m); beams.push(m); };
+      for (const dx of [-0.3, 0.3]) { quad([[14.22 + dx - 0.28, 2.8, 0.05], [14.22 + dx + 0.28, 2.8, 0.05], [13.4 + dx + 0.35, 0.03, 3.6], [13.4 + dx - 0.35, 0.03, 3.6]]); quad([[17.95, 2.6, 5.6 + dx - 0.25], [17.95, 2.6, 5.6 + dx + 0.25], [14.9, 0.03, 6.2 + dx + 0.32], [14.9, 0.03, 6.2 + dx - 0.32]]); } }
+
+    /* ----- 알갱이 ----- */
+    const PT = [], PMAX = low ? 90 : 220;
+    function bit(k, x, y, z, o) { if (PT.length >= PMAX) PT.shift(); PT.push(Object.assign({ k, x, y, z, vx: 0, vy: 0, vz: 0, g: 0, t: 0, T: 1, s: 1, s1: 0, c: 0xffffff, r: Math.random() * 6, w: 0, dr: 0 }, o)); }
+    const rr = (a, b) => a + Math.random() * (b - a);
+    const burst = (k, n, x, y, z, o, sp, up) => { if (low) n = Math.ceil(n * 0.5); for (let i = 0; i < n; i++) { const a = Math.random() * PI * 2, v = sp * rr(0.4, 1); bit(k, x, y, z, Object.assign({}, o, { vx: Math.sin(a) * v, vz: Math.cos(a) * v, vy: up * rr(0.6, 1.1), T: o.T * rr(0.7, 1.2), w: rr(-4, 4) })); } };
+    const puffs = (n, x, y, z, c, s) => burst('b_puff', n, x, y, z, { c: c || 0xb8a898, T: 0.7, s: s || 1, dr: 3, g: -0.3 }, 0.9, 0.35);
+    function bitsTick(dt) {
+      for (let i = PT.length - 1; i >= 0; i--) {
+        const p = PT[i]; p.t += dt; if (p.t >= p.T) { PT.splice(i, 1); continue; }
+        const d = Math.exp(-p.dr * dt); p.vx *= d; p.vz *= d; p.vy = p.vy * d - p.g * dt; p.x += p.vx * dt; p.y += p.vy * dt; p.z += p.vz * dt; if (p.g > 0 && p.y < 0.03) { p.y = 0.03; p.vx *= 0.6; p.vz *= 0.6; p.vy = 0; }
+        const f = p.t / p.T, s = p.s * (p.grow ? 0.5 + f : 1) * (f > 0.6 ? lerp(1, p.s1, (f - 0.6) / 0.4) : Math.min(1, p.t * 14)); if (s <= 0.02) continue;
+        p.r += p.w * dt; live.put(p.k, mtx(p.x + (p.sway ? Math.sin(p.t * 3 + p.r) * p.sway : 0), p.y, p.z, p.k === 'b_note' ? 0 : p.r, p.k === 'b_flake' ? p.r * 0.7 : 0, 0, s), C0.set(p.c));
+      }
+    }
+
+    /* ----- 픽셀 효과(pixelfx)를 세워 놓은 판에 ----- */
+    const PFX = G.PixelFX, FXP = [], FXMAX = low ? 2 : 6;
+    function pfx(id, x, y, z, o) {
+      o = o || {}; if (!PFX || !PFX.fx || !PFX.fx[id] || (opt.fxLv && opt.fxLv() <= 0)) return null; if (FXP.length >= FXMAX) kill(FXP[0]);
+      const mod = PFX.fx[id], sz = mod.meta.size, og = mod.meta.origin || [sz[0] / 2, sz[1] * 0.85]; let inst; const w = sz[0], h = sz[1];
+      try { inst = PFX.createFx(mod, Object.assign({ x: og[0], y: og[1], seed: 1 + (Math.random() * 999 | 0) }, o.fo || {})); } catch (e) { return null; }
+      const cv = document.createElement('canvas'); cv.width = w; cv.height = h; const g = cv.getContext('2d'), tex = new THREE.CanvasTexture(cv); tex.magFilter = tex.minFilter = THREE.NearestFilter; tex.generateMipmaps = false; tex.colorSpace = THREE.SRGBColorSpace;
+      const k = o.px || 1 / 40, geo = new THREE.PlaneGeometry(w * k, h * k); geo.translate((w / 2 - og[0]) * k, (og[1] - h / 2) * k, 0);
+      const m = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false, depthTest: o.depth !== false, toneMapped: false })); m.material.color.setScalar(o.k || 1.1); m.position.set(x, y, z); m.renderOrder = 8; scene.add(m);
+      const f = { m, inst, g, tex, fr: PFX.createFrame(w, h), im: g.createImageData(w, h), t: 0, acc: 1, T: o.T || mod.meta.duration || 1.5 }; FXP.push(f); return f;
+    }
+    function kill(f) { const i = FXP.indexOf(f); if (i >= 0) FXP.splice(i, 1); scene.remove(f.m); f.m.geometry.dispose(); f.m.material.dispose(); f.tex.dispose(); }
+    function pfxTick(dt, cam) {
+      for (const f of FXP.slice()) {
+        f.t += dt; f.acc += dt; f.m.quaternion.copy(cam.quaternion); if (f.t > f.T) { kill(f); continue; }
+        if (f.acc < 1 / 24) continue;
+        try { f.inst.update(Math.min(0.1, f.acc)); PFX.clearFrame(f.fr); f.inst.draw(f.fr); PFX.composite(f.fr, f.im.data, null, 0.4); f.g.putImageData(f.im, 0, 0); f.tex.needsUpdate = true; } catch (e) { kill(f); }
+        f.acc = 0;
+      }
+    }
+
+    /* ======================= 상태에 따른 붙박이 ======================= */
+    let st = null, Lay = null, key = '', cand = [], sway = [];
+    function state(s) {
+      st = s; const k = JSON.stringify([s.up, s.deco, s.pl, s.tb, s.rooms, s.plots, s.kiln, s.ph === 'svc', s.staff, T.ssnOf(s)]);
+      if (k === key) return; key = k; Lay = T.layout(s); build();
+    }
+    const SEASON = [0xffffff, 0xf2ffd8, 0xffd8a0, 0xffffff];
+    function build() {
+      fixed.begin(); cand = []; sway = [];
+      const ssn = T.ssnOf(st), gc = SEASON[ssn] || 0xffffff; if (ground) { if (!ground.userData.m) { ground.userData.m = ground.material = gfx.litMat(); } ground.material.color.set(gc); if (yard && !yard.userData.m) yard.userData.m = yard.material = gfx.litMat(); for (const m of [ground, yard]) if (m) m.material.userData.snow.value = ssn === 3 ? 1 : 0; }
+      const furs = st.deco.includes('furs');
+      for (const tb of Lay.tbs) {
+        if (tb.bar) continue; const rect = tb.sh === 'rect'; setp(rect ? 'table_rect' : 'table_round', tb.x, 0, tb.z, (tb.r || 0) * HP);
+        const cx = tb.x + (rect ? 0.05 : 0), y = 0.835; setp('candle', cx, y, tb.z, 0); cand.push([cx, y, tb.z]);
+      }
+      if (furs) for (const q of Lay.seats) setp('deco_furs', q.x, Lay.tbs[q.tb].bar ? 0.75 : 0.5, q.z, q.yaw);
+      // 술통
+      const nck = Lay.nck != null ? Lay.nck : T.caskCap(st);
+      for (let i = 0; i < nck; i++) setp('cask', 6.8 + i * 1.08, 0.12, 0.5, 0);
+      setp('cauldron', 1.7, 0.42, 0.62, 0); setp('woodpile', 0.35, 0, 9.9, 0);
+      for (const c of Lay.crates || []) { const x = (c[0] + c[2]) / 2, z = (c[1] + c[3]) / 2; setp('crate_a', x - 0.25, 0, z, 0.2); setp('crate_b', x + 0.35, 0, z + 0.15, -0.3); setp('sack', x, 0, z + 0.55, 0.5); }
+      // 꾸미기
+      for (const d of Lay.deco || []) {
+        const D = T.DC[d.id], n = 'deco_' + d.id; if (d.way === 'seat') continue; let y = 0, x = d.x, z = d.z, ry = (d.r || 0) * HP;
+        if (d.way === 'wall') { const w = T.WALLS[d.s]; y = w && /위/.test(w.nm || '') ? 2.6 : D.wy || 2.35; if (w) { x = w.x; z = w.z; ry = w.wall === 'left' || w.wall === 'l' || w.wall === 'w' || w.x < 0.6 ? HP : 0; if (ry) { x = d.s === 4 ? 0.72 : 0.06; y = d.s === 4 ? 2.75 : 2.3; } else { z = 0.06; y = d.s === 0 ? 2.3 : 2.75; } } }
+        if (d.way === 'beam') { sway.push([n, x, 3.4, z, ry, sway.length]); if (D.glow) cand.push([x, 2.2, z, 0xffc078, 5.5]); continue; }
+        setp(n, x, y, z, ry); if (D.glow) cand.push([x, y + 1.35, z, 0xffb870, 2.6]);
+      }
+      // 마당: 이랑 · 건조대
+      const np = T.plotCap(st); for (let i = 0; i < np; i++) {
+        const x = -5.6 + (i % 2) * 2.4, z = 2.4 + Math.floor(i / 2) * 1.8; setp('plot', x, 0, z, 0); const p = st.plots[i];
+        if (p) { const C = T.CR[p.c], f = p.g / C.days; setp('crop_' + p.c + '_' + (f >= 1 ? 3 : f > 0.34 ? 2 : 1), x, 0, z, 0); }
+      }
+      setp('kiln', -2.1, 0, 9.4, 0); if (st.kiln > 0) setp('kiln_barley', -2.1, 0, 9.4, 0);
+      // 바깥
+      const O = [['tree_a', -9.6, 1.2, 0], ['tree_b', -10.4, 5.8, 1], ['pine', -9.2, -3.2, 2], ['bush', -8.3, 3.4, 0], ['tree_a', 21.8, 2.2, 2], ['pine', 23.6, 5.6, 1], ['bush', 20.4, 4.6, 0], ['rock_a', 20.2, 11.6, 0], ['lamp_post', 19.4, 7.2, 0], ['signboard', 18.9, 10.3, 0.3], ['well', -7.2, 9.8, 0], ['cart', 21.6, 9.4, 0.6], ['rock_b', -8.8, 8.4, 1], ['bush', -9.8, 10.8, 2], ['pine', -7.4, -4.4, 0], ['tree_b', 21.2, -3.4, 0]];
+      const SNOWC = new THREE.Color(1, 1, 2.5), tc = new THREE.Color(ssn === 2 ? 0xffb070 : ssn === 0 ? 0xf4ffd8 : 0xffffff);
+      for (const o of O) setp(o[0], o[1], o[0] === 'well' ? 0 : -0.35, o[2], o[3], 1, ssn === 3 ? SNOWC : /tree|bush/.test(o[0]) ? tc : null);
+      // 객실
+      if (st.rooms) { setp('room_frame', 9, ROOM.y, ROOM.z, 0); for (let i = 0; i < 4; i++) setp(i < st.rooms.length ? 'room_' + st.rooms[i] : 'room_closed', ROOM.x(i), ROOM.y, ROOM.z, 0); }
+      if (st.ph !== 'svc') { for (const q of Lay.seats) setp(Lay.tbs[q.tb].bar ? 'stool_bar' : 'stool', q.x, 0, q.z, q.yaw); setp('questboard', 14.6, 1.0, 0.1, 0); }
+      if (st.ph === 'night') { cand = cand.slice(0, 2); (st.rooms || []).forEach((k, i) => cand.push([ROOM.x(i), ROOM.y + 1.0, ROOM.z + 0.6, 0xffc890, 6])); }
+      fixed.end(); planLights(cand);
+    }
+
+    /* ======================= 사람 ======================= */
+    const ppl = new Map(), spare = {};
+    const seatOf = (n) => 'k_' + n;
+    const modelOf = {
+      ch: (c) => (c.s >= 0 ? seatOf(c.s) : 'k_' + c.kind),
+      g: (g) => { if (g.reg > 0) return 'r_' + T.REG[g.reg - 1].id; const n = 'g_' + T.GUEST[g.ty].id; return g.id % 2 && has(n + '_b') ? n + '_b' : n; },
+    };
+    const FALL = { c: 'p_keeper', k: 'p_maid', g: 'p_farm', r: 'p_scholar' };
+    function person(id, model) {
+      let P = ppl.get(id);
+      if (P && P.model !== model) { drop(id); P = null; }
+      if (!P) {
+        const m = has(model) ? model : FALL[id[0]] || 'p_farm', free = spare[m] && spare[m].pop(); const A = free || AC.actor(m); A.mesh.visible = true; scene.add(A.mesh); A.play(null, { layer: 'upper' });
+        P = { id, model, m, A, x: null, z: 0, yaw: 0, sp: 0, use: 0 }; ppl.set(id, P);
+      }
+      P.use = 1; return P;
+    }
+    function drop(id) { const P = ppl.get(id); if (!P) return; scene.remove(P.A.mesh); (spare[P.m] = spare[P.m] || []).push(P.A); ppl.delete(id); }
+    const angTo = (a, b) => { let d = (b - a) % (PI * 2); if (d > PI) d -= PI * 2; if (d < -PI) d += PI * 2; return d; };
+    /* 보이는 자리: 시뮬 자리를 부드럽게 따라가고, 자리에 앉을 때는 미끄러지듯 */
+    function place(P, x, y, z, yaw, dt, snap) {
+      if (P.x == null) { P.x = x; P.y = y; P.z = z; P.yaw = yaw; P.sp = 0; }
+      const ox = P.x, oz = P.z, d = Math.hypot(x - P.x, z - P.z), k = snap && d < 0.6 ? 1 : 1 - Math.exp(-dt * (d > 1.5 ? 30 : 11)); P.x += (x - P.x) * k; P.z += (z - P.z) * k; P.y += (y - P.y) * (1 - Math.exp(-dt * 10));
+      P.yaw += angTo(P.yaw, yaw) * (1 - Math.exp(-dt * 13)); P.sp += (Math.hypot(P.x - ox, P.z - oz) / Math.max(dt, 1e-3) - P.sp) * (1 - Math.exp(-dt * 14));
+      P.A.mesh.position.set(P.x, P.y, P.z); P.A.mesh.rotation.y = P.yaw;
+    }
+    const anim = (P, n, alt, o) => P.A.play(P.A.has(n) ? n : alt || 'idle', o);
+    /* 뼈에 물건 붙이기: 뼈 원점 기준 칸 단위 위치 + 회전 */
+    const RAD = PI / 180, HOLD = {   // people.py ATTACH와 같게: [뼈, x, y, z(칸), 회전 도 XYZ]
+      mug: ['handR', 0, -3.5, -1.8, 90, 90, 0], plate: ['handR', 0, -2.6, 0.9, 90, 0, 0], tray: ['body', 0, 3.2, 7.8, 3, 0, 0], ladle: ['handR', 0, -1.2, 0, -90, 0, 0], mop: ['handR', 0, -1.2, 0, -90, 0, 0], peel: ['handR', 0, -1.2, 0, 90, 0, 0], log: ['handR', 0, -2.2, 0, 0, 0, 90],
+      spear: ['handR', 0, -1.2, 0, 90, 0, 0], pole: ['handR', 0, -1.2, 0, 90, 0, 0], staff: ['handR', 0, -1.2, 0, 90, 0, 0], lantern: ['handR', 0, -1.6, 0, 0, 0, 0], shield: ['foreL', 1.9, -2.2, 0, 0, 90, 0], bow: ['body', 0, 4.2, -4.2, 0, 0, 32], lute: ['body', 1.6, 5.2, -4.6, 0, 180, 38], luteplay: ['body', 1.7, 2.6, 4.6, 0, 0, -74], satchel: ['hips', 5, 0.2, 0, 0, 90, 0] };
+    const HM = {}; for (const k in HOLD) { const h = HOLD[k]; HM[k] = new THREE.Matrix4().compose(new THREE.Vector3(h[1] * U, h[2] * U, h[3] * U), new THREE.Quaternion().setFromEuler(new THREE.Euler(h[4] * RAD, h[5] * RAD, h[6] * RAD)), new THREE.Vector3(1, 1, 1)); }
+    /* 단골이 지니는 물건 */
+    const PROP = { lance: 'spear', lamp: 'lantern', marsh: 'pole', shield: 'shield', night: 'bow', bard: 'lute', mage: 'staff', robber: 'satchel' }, INHAND = { spear: 'hold_pole', pole: 'hold_pole', staff: 'hold_pole', lantern: 'hold_lantern' };
+    const MOM = { serve: 0.5, drop: 0.5, stoke: 0.44 };   // 물건이 손을 떠나는 때(동작 길이에 대한 비율)
+    function inHand(P, kind, name, col) { const b = P.A.bone(HOLD[kind][0]); if (!b || !has(name)) return; M1.multiplyMatrices(b.matrixWorld, HM[kind]); live.put(name, M1, col); }
+    const onTray = (P, name, x, z) => { const b = P.A.bone('body'); if (!b || !has(name)) return; M1.multiplyMatrices(b.matrixWorld, HM.tray).multiply(mtx(x * U, 0.6 * U, z * U)); live.put(name, M1); };
+    const held = (P, code) => inHand(P, code < 11 ? 'mug' : 'plate', alt(itemOf(code)));
+    const wv = new THREE.Vector3();
+    const itemOf = (code) => (code === 99 ? 'dirty_1' : code < 11 ? 'd_' + T.DRINK[code - 1].id : 'f_' + T.DISH[code - 11].id);
+    const alt = (n) => (has(n) ? n : /^d_/.test(n) || /mug/.test(n) ? 'mug' : n);
+
+    function staff(c, id, dt, ctx) {
+      const P = person(id, modelOf.ch(c)), act = S.chAct ? S.chAct(c) : c.mv ? 'walk' : 'idle', b = c.busy;
+      place(P, c.rx != null ? c.rx : c.x, 0, c.rz != null ? c.rz : c.z, c.ryaw != null ? c.ryaw : c.yaw, dt, c.s === ctx.me);
+      const moving = /walk$/.test(act), n = (c.carry || []).length;
+      if (b && !moving) {
+        if (P.op !== b.op + b.id || b.t < (P.bt || 0) - 0.05) { P.op = b.op + b.id; const cl = AC.clips[b.op], T1 = b.op === 'pour' ? 0 : b.T; anim(P, b.op, 'idle', { restart: true, at: 0, fade: 0.1, speed: ONCE[b.op] && cl && T1 > 0.05 ? clamp(cl.len / T1, 0.5, 3.2) : 1 }); }
+        P.bt = b.t; P.A.play(null, { layer: 'upper' });
+      } else {
+        P.op = null; P.bt = 0;
+        if (moving) { const fast = P.sp > 1.7 && P.A.has('hurry'); anim(P, fast ? 'hurry' : 'walk', 'walk', { fade: 0.12, speed: clamp(P.sp / (fast ? PACE.hurry : PACE.walk), 0.5, 1.6) }); } else anim(P, c.s % 2 ? 'idle2' : 'idle', 'idle', { fade: 0.18 });
+        P.A.play(n ? (n > 1 ? 'carry2' : 'carry1') : null, { layer: 'upper' });
+      }
+      P.A.tick(dt); P.A.mesh.updateMatrixWorld(true);
+      if (b && !moving) {
+        if (b.op === 'pour') {
+          const f = b.f == null ? clamp(b.t / (b.T || 1), 0, 1) : b.f, dk = T.DRINK[(b.code || 1) - 1], kx = Lay && Lay.S[b.id] ? Lay.S[b.id].x : c.x; inHand(P, 'mug', alt('mug_empty'));
+          live.put('b_stream', mtx(kx, 0.34, 0.98, 0, 0, 0, 1, 0.14, 1), C0.set(dk ? dk.col : 0xd89a40)); if (Math.random() < dt * 22) bit('b_drop', kx, 0.36, 1.0, { c: 0xfff0d0, vx: rr(-0.4, 0.4), vy: rr(0.3, 0.8), vz: rr(0, 0.5), g: 5, T: 0.35, s: 0.8 });
+          if (f > 1) { if (Math.random() < dt * 30) bit('b_drop', kx, 0.4, 1.05, { c: 0xfff4dc, vx: rr(-0.5, 0.5), vy: 0.8, vz: rr(0, 0.6), g: 6, T: 0.4, s: 1.4 }); }
+        } else if (b.op === 'mop') inHand(P, 'mop', 'mop'); else if (b.op === 'plate') inHand(P, 'ladle', 'ladle'); else if (b.op === 'cook' || b.op === 'take') inHand(P, 'peel', 'peel'); else if (b.op === 'stoke') { if (b.t < b.T * MOM.stoke) inHand(P, 'log', 'log'); }
+        else if (b.op === 'wash') { inHand(P, 'mug', alt('mug_empty')); if (Math.random() < dt * 14) bit('b_puff', 0.56 + rr(-0.3, 0.3), 0.92, 5.6 + rr(-0.3, 0.3), { c: 0xe8f0f4, s: 0.45, vy: 0.35, vx: rr(0, 0.3), T: 0.6 }); } else if (b.op === 'treat') inHand(P, 'mug', 'mug');
+        if (b.op === 'mop' && Math.random() < dt * 9) bit('b_drop', c.x + Math.sin(c.yaw) * 0.6, 0.05, c.z + Math.cos(c.yaw) * 0.6, { c: 0xcfe0e8, vx: rr(-0.8, 0.8), vy: 0.7, vz: rr(-0.5, 0.5), g: 5, T: 0.4 });
+      }
+      // 든 것: 내려놓는 동작은 정해진 때에 손을 떠나 식탁으로
+      let L = c.carry || []; if (b && !moving && MOM[b.op] && b.op !== 'stoke' && n && b.t > b.T * MOM[b.op]) {
+        const k = Math.max(0, L.findIndex((q) => q.c === b.code)), it = L[k]; L = L.filter((_, i) => i !== k);
+        if (b.op === 'serve') { const h = P.A.bone('handR'); if (h) { wv.setFromMatrixPosition(h.matrixWorld); put(alt(itemOf(it.c)), wv.x + Math.sin(P.yaw) * 0.12, 0.838, wv.z + Math.cos(P.yaw) * 0.12, P.yaw); } }
+      }
+      if (n === 1) { if (L.length && !(b && !moving && /^(pour|plate|wash|mop|cook|take|stoke|treat)$/.test(b.op))) held(P, L[0].c); } else if (n > 1) {
+        inHand(P, 'tray', 'tray'); for (let i = 0; i < Math.min(6, L.length); i++) onTray(P, alt(itemOf(L[i].c)), ((i % 2) - 0.5) * 5, (Math.floor(i / 2) - (L.length > 2 ? 0.5 : 0)) * 4);
+      }
+      if (c.s >= 0 && (ctx.nHuman > 1 || c.s === ctx.me) && st.ph === 'svc') live.put('b_ring', mtx(P.x, 0.01, P.z, 0, 0, 0, c.s === ctx.me ? 1.15 : 1), C0.set(opt.seatCol(c.s)).multiplyScalar(0.75));
+      if (moving && P.sp > 2 && Math.random() < dt * 5) bit('b_puff', P.x, 0.06, P.z, { c: 0x9a8470, s: 0.45, vy: 0.25, T: 0.4, dr: 2 });
+      c.vx = P.x; c.vz = P.z; return P;
+    }
+    function guest(g, dt) {
+      if (g.st === 6) return; const P = person('g' + g.id, modelOf.g(g)), a = S.actOf ? S.actOf(W, g) : g.st >= 1 && g.st <= 3 ? 'wait' : 'walk';
+      const s = g.seat >= 0 && g.st >= 1 && g.st <= 3 ? W.Lay.seats[g.seat] : null, tb = s && W.Lay.tbs[s.tb], bar = tb && tb.bar;
+      if (s) place(P, s.x, bar ? 0.25 : 0, s.z, s.yaw, dt); else {
+        let y = 0; const gx = g.rx != null ? g.rx : g.x, gz = g.rz != null ? g.rz : g.z; if (g.st === 5) y = clamp((3.2 - gz) / 3.2, 0, 1) * 2.4; place(P, gx, y, gz, g.yaw, dt, true);
+      }
+      const angry = a === 'angry';
+      if (s) anim(P, ACT[a] || 'sit', 'sit', { fade: 0.2, sync: a === 'cheers' }); else if (P.sp > 0.25 || /walk|angry|run|up/.test(a)) { const r = a === 'run' && P.A.has('run'); anim(P, a === 'up' ? 'stairs' : r ? 'run' : 'walk', 'walk', { fade: 0.14, speed: clamp(P.sp / (r ? PACE.run : a === 'up' ? PACE.stairs : PACE.walk), 0.4, 2) }); } else anim(P, ACT[a] || 'idle', 'idle', { fade: 0.2 });
+      const pr = g.reg > 0 ? PROP[T.REG[g.reg - 1].id] : null, up = !s && pr && INHAND[pr]; P.A.play(up && P.A.has(up) ? up : angry ? 'angry_walk' : null, { layer: 'upper' }); P.A.tick(dt); P.A.mesh.updateMatrixWorld(true);
+      if (pr) { if (!s || !INHAND[pr]) inHand(P, pr, 'prop_' + pr); else { const lx = Math.cos(s.yaw) * 0.42 - Math.sin(s.yaw) * 0.2, lz = -Math.sin(s.yaw) * 0.42 - Math.cos(s.yaw) * 0.2; if (pr === 'lantern') put('prop_lantern', s.x + lx, 0.62, s.z + lz, s.yaw); else live.put('prop_' + pr, mtx(s.x + lx, 0.86, s.z + lz, s.yaw, -0.1, 0.1)); } }   // 앉으면 옆에 세워 둠
+      if (s && g.st === 3) {   // 자기 앞의 잔 · 접시
+        const fx = Math.sin(s.yaw), fz = Math.cos(s.yaw), dd = bar ? 0.62 : tb.sh === 'rect' ? 0.52 : 0.55, y = bar ? 1.125 : 0.838, got = g.got || [], dr = got.filter((c) => c < 11), fo = got.filter((c) => c > 10);
+        const cd = dr.length ? dr[dr.length - 1] : 0, cf = fo.length ? fo[fo.length - 1] : 0;
+        if (cd) { if (LIFT[a]) held(P, cd); else put(alt(itemOf(cd)), s.x + fx * dd - fz * 0.17, y, s.z + fz * dd + fx * 0.17, s.yaw); }
+        if (cf) put(itemOf(cf), s.x + fx * dd + fz * 0.14, y, s.z + fz * dd - fx * 0.14, s.yaw);
+        if ((a === 'sing' || a === 'clap') && Math.random() < dt * 0.9) bit('b_note', P.x + rr(-0.2, 0.2), 1.75, P.z, { c: [0xffd070, 0xff9a60, 0xffe8b0][(Math.random() * 3) | 0], vy: 0.45, T: 1.7, s: 0.8, sway: 0.08 });
+      }
+      if (a === 'rowdy' && Math.random() < dt * 3) bit('b_ember', P.x + rr(-0.2, 0.2), 1.7, P.z, { c: 0xff5030, vy: 0.6, T: 0.6, s: 1.3 });
+      if (a === 'doze' && Math.random() < dt * 0.8) bit('b_puff', P.x + 0.15, 1.5, P.z, { c: 0xdfe4f0, vy: 0.22, vx: 0.08, T: 1.5, s: 0.4, grow: 1 });
+      g.vx = P.x; g.vz = P.z; g.vy = P.y;
+    }
+
+    /* ======================= 매 프레임 ======================= */
+    let W = null, tm = 0, dayF = 0, nightF = 0, partyF = 0, fireF = 0.8, sm = {};
+    const gate = (k, dt, per) => { sm[k] = (sm[k] || 0) + dt * per; if (sm[k] < 1) return false; sm[k] %= 1; return true; };
+    const homes = [[9.0, 1.75, 0], [2.6, 2.9, -0.6], [10.8, 4.3, 0.2], [6.0, 7.2, 0.3]], homesN = [[9.0, 1.75, 0], [6.6, 4.2, 0.4], [10.6, 7.0, -0.3], [3.0, 7.2, -1.2]];
+    function tick(dt, ctx) {
+      if (!st) return; tm += dt; W = st.ph === 'svc' ? ctx.W : null; live.begin(); for (const P of ppl.values()) P.use = 0;
+      if (W) {
+        W.ch.forEach((c, i) => staff(c, 'c' + i, dt, ctx)); W.np.forEach((c, i) => staff(c, 'k' + i, dt, ctx)); for (const g of W.g) guest(g, dt);
+        if (W.inj) { const P = person('gi', W.inj.reg > 0 ? 'r_' + T.REG[W.inj.reg - 1].id : 'g_' + T.GUEST[W.inj.ty].id); place(P, W.inj.x, 0, W.inj.z, -HP, dt, true); anim(P, 'hurtlie', 'sit'); P.A.tick(dt); P.A.mesh.updateMatrixWorld(true); if (gate('inj', dt, 2.2)) live.put('b_ring', mtx(W.inj.x, 0.012, W.inj.z), C0.set(0xff6040)); live.put('b_ring', mtx(W.inj.x, 0.012, W.inj.z, 0, 0, 0, 1.1 + 0.25 * Math.sin(tm * 5)), C0.set(0xd84030)); }
+        // 의자(부서진 것은 넘어짐) · 식탁 위 빈 그릇
+        for (const q of W.Lay.seats) { const bar = W.Lay.tbs[q.tb].bar; if (q.brk) live.put(has('stool_broken') ? 'stool_broken' : 'stool', mtx(q.x, has('stool_broken') ? 0 : 0.2, q.z, q.yaw, has('stool_broken') ? 0 : HP)); else put(bar && has('stool_bar') ? 'stool_bar' : 'stool', q.x, 0, q.z, q.yaw); }
+        for (const tb of W.Lay.tbs) { const n = Math.min(8, tb.dm + tb.dp); for (let k = 0; k < n; k++) { const a = k * 2.1 + tb.i, r = 0.2 + (k % 3) * 0.09, x = tb.x + Math.sin(a) * r * (tb.bar ? 7 : 1.1), z = tb.z + Math.cos(a) * r * (tb.bar ? 0.4 : 0.8); put(k < tb.dm ? alt('mug_empty') : alt('plate_empty'), x, tb.bar ? 1.125 : 0.838, z, a); } }
+        W.ov.forEach((o, i) => { if (!o) return; const sg = S.ovenStage ? S.ovenStage(o) : 0; put('f_' + o.r, 3.55 + i * 0.27, 0.93, 1.32, 0, 0.72, sg === 3 ? C0.set(0x4a3a34) : null); if (sg === 1 && gate('ovs', dt, 5)) bit('b_puff', 3.6 + i * 0.27, 1.05, 1.35, { c: 0xfff0d8, vy: 0.6, T: 0.9, s: 0.55, grow: 1 }); if (sg === 3 && gate('ovb', dt, 11)) bit('b_puff', 3.6 + i * 0.27, 1.1, 1.3, { c: 0x4a4448, vy: 0.9, vx: rr(-0.1, 0.1), T: 1.4, s: 1, grow: 1 }); });
+        for (const p of W.sp) { live.put(has('spill') ? 'spill' : 'b_disc', mtx(p.x, 0.01, p.z, p.id * 1.3)); }
+      } else {
+        const H = st.ph === 'night' ? homesN : homes; for (let s = 0; s < st.n; s++) { const h = H[s % 4], P = person('c' + s, seatOf(s)); place(P, h[0], 0, h[1], h[2], dt); anim(P, st.ph === 'night' && s === 1 ? 'mop' : s % 2 ? 'idle2' : 'idle', 'idle'); P.A.play(null, { layer: 'upper' }); P.A.tick(dt); P.A.mesh.updateMatrixWorld(true); if (st.ph === 'night' && s === 1) inHand(P, 'mop', 'mop'); }
+        (st.staff || []).forEach((k, i) => { const h = [[1.75, 5.6, -HP], [11.8, 6.9, 0], [3.8, 1.9, PI], [16.6, 7.6, -0.8]][['scullion', 'hand', 'cookhand', 'bouncer'].indexOf(k)] || [6 + i, 7, 0], P = person('k' + i, 'k_' + k); place(P, h[0], 0, h[1], h[2], dt); anim(P, k === 'scullion' ? 'wash' : 'idle', 'idle'); P.A.tick(dt); });
+      }
+      sleepers(dt);
+      for (const [id, P] of ppl) if (!P.use) drop(id);
+      // 계산대 잔 · 찬장 접시 · 설거지통
+      const mug = W ? W.mug : T.mugCap(st), pl = W ? W.plate : T.plateCap(st); for (let i = 0; i < Math.min(16, mug); i++) put(alt('mug_empty'), 6.5 + (i % 8) * 0.2, 1.125, 2.46 + (i >= 8 ? 0.2 : 0), i * 0.7); for (let i = 0; i < Math.min(12, pl); i++) put(alt('plate_empty'), 0.62, 0.945 + i * 0.03, 3.95, i);
+      if (W) for (let i = 0; i < Math.min(8, W.tub.m + W.tub.p); i++) put(i % 2 ? alt('mug_empty') : alt('plate_empty'), 0.42 + (i % 3) * 0.16, 0.9 + Math.floor(i / 3) * 0.05, 5.4 + (i % 2) * 0.28, i);
+      // 난로
+      const fire = W ? W.fire == null ? 80 : W.fire : 80; fireF += (fire / 100 - fireF) * (1 - Math.exp(-dt * 2)); put(has('logs_1') ? 'logs_' + (fire > 62 ? 3 : fire > 28 ? 2 : 1) : 'log_fire', 0.52, 0.1, 8.2, HP);
+      if (has('logs_2')) put('logs_2', 1.7, 0.08, 0.55, 0, 0.75); else put('log_fire', 1.7, 0.08, 0.55, 0, 0.8);
+      for (const s of sway) { const a = Math.sin(tm * 0.8 + s[5]) * 0.025; live.put(s[0], mtx(s[1], s[2], s[3], s[4], a, a * 0.6)); }
+      ambient(dt); bitsTick(dt); marks(ctx); live.end(); pfxTick(dt, ctx.cam); lights(dt, ctx);
+      fT += dt; if (fT > 1 / 15) { fT %= 1 / 15; fireStep(); }
+      for (const f of flames) f.rotation.y = 0;
+      const cx = ctx.cam.position; fHearth.rotation.y = fHearth2.rotation.y = Math.atan2(cx.x - 0.6, cx.z - 8.2) * 0.6 + 0.5; setFlame(fHearth, fireF > 0.6 ? 2 : fireF > 0.3 ? 1 : 0, clamp(fireF * 1.15, 0.12, 1.1)); setFlame(fHearth2, fireF > 0.5 ? 1 : 0, clamp(fireF, 0.1, 1)); fOven.visible = !!(W && W.ov.some((o) => o)) || st.ph === 'morn';
+    }
+    function sleepers(dt) {
+      if (!st.rooms) return; const L = [];
+      if (W && W.sleep) for (const q of W.sleep) L.push(q); else if (st.ph !== 'svc' && st.rpt && st.rpt.sleep && st.ph === 'night') for (const q of st.rpt.sleep) L.push(q);
+      const used = {}; for (const q of L) {
+        const i = q[0], kind = st.rooms[i], B = BEDS[kind]; if (!B) continue; const n = used[i] = (used[i] || 0) + 1, b = B[n - 1]; if (!b) continue; const id = String(q[1]), m = id[0] === '@' ? 'r_' + id.slice(1) : 'g_' + id;
+        const P = person('g~' + i + '_' + n, m); place(P, ROOM.x(i) + b[0], ROOM.y + b[1], ROOM.z + b[2], b[3], dt, true); anim(P, 'sleep_bed', 'sit'); P.A.tick(dt); live.put('blanket', mtx(P.x, P.y, P.z, b[3]), C0.set([0x9a6a5a, 0x6a7a9a, 0x7a8a5a, 0xa08a5a][(i * 3 + n) % 4])); if (gate('zz' + i, dt, 0.5)) bit('b_puff', P.x, P.y + 0.5, P.z, { c: 0xdfe4f0, vy: 0.2, vx: 0.08, T: 1.8, s: 0.45, grow: 1 });
+      }
+    }
+    function ambient(dt) {
+      if (gate('st', dt, low ? 3 : 6)) bit('b_puff', 1.7 + rr(-0.22, 0.22), 0.98, 0.7, { c: 0xe0d4cc, vy: rr(0.3, 0.5), vx: rr(-0.05, 0.05), T: 1.7, s: 0.55, grow: 1 });
+      if (gate('em', dt, (low ? 2 : 5) * fireF)) bit('b_ember', 0.7, 0.5, 8.2 + rr(-0.3, 0.3), { c: Math.random() < 0.5 ? 0xffb040 : 0xff7020, vy: rr(0.6, 1.3), vx: rr(0, 0.35), T: rr(0.5, 1.1), s: rr(0.6, 1), sway: 0.05 });
+      if (gate('em2', dt, low ? 1 : 2)) bit('b_ember', 1.7 + rr(-0.3, 0.3), 0.3, 0.95, { c: 0xff9030, vy: rr(0.4, 0.9), T: 0.6, s: 0.7 });
+      const s = T.ssnOf(st), wet = st.ev === 'rain' || st.ev === 'storm', k = low ? 0.35 : 1; const side = () => (Math.random() < 0.6 ? rr(-9, -0.8) : rr(18.8, 24));
+      if (wet) { if (gate('wx', dt, 40 * k)) for (let i = 0; i < 2; i++) bit('b_drop', side(), rr(3, 5), rr(-2, 11), { c: 0x9ab4d0, vy: -9, T: 0.5, s: 0.7, s1: 1 }); } else if (s === 3) { if (gate('wx', dt, 9 * k)) bit('b_drop', side(), rr(4, 6), rr(-3, 11), { c: 0xffffff, vy: -0.9, vx: 0.2, T: 5, s: 1, sway: 0.1 }); } else if (s === 2 || s === 0) { if (gate('wx', dt, 1.6 * k)) bit('b_flake', side(), rr(3, 4.5), rr(-1, 10), { c: s === 2 ? [0xd07a30, 0xb84a28, 0xd8a848][(Math.random() * 3) | 0] : 0xffd0dc, vy: -0.6, vx: 0.35, T: 5.5, s: 1.3, w: 2, sway: 0.18 }); } else if (dayF < 0.2 && gate('wx', dt, 1.5 * k)) bit('b_ember', side(), rr(0.4, 1.6), rr(1, 11), { c: 0xd8ff80, vy: 0.08, T: 3, s: 0.8, sway: 0.4 });
+      if (partyF > 0.4 && gate('pt', dt, 5 * k)) bit('b_note', rr(3, 16), rr(1.2, 1.9), rr(4.5, 9.8), { c: [0xffd070, 0xff9a60, 0xffe8b0][(Math.random() * 3) | 0], vy: 0.5, T: 1.9, s: 0.75, sway: 0.1 });
+      if (dayF > 0.5 && gate('du', dt, 3 * k)) bit('b_ember', rr(12.6, 14.6), rr(0.6, 2.2), rr(0.6, 3.2), { c: 0x6a6048, vy: 0.05, T: 3.2, s: 0.45, sway: 0.1 });
+    }
+    function marks(ctx) {
+      const t = ctx.target; if (t) { const w = Math.max(0.5, t.x1 - t.x0 + 0.22), d = Math.max(0.5, t.z1 - t.z0 + 0.22), k = 1 + 0.03 * Math.sin(tm * 6); live.put('b_brk', mtx((t.x0 + t.x1) / 2, 0.012, (t.z0 + t.z1) / 2, 0, 0, 0, w * k, 1, d * k), C0.set(t.no ? 0x8a7a70 : 0xffd070)); }
+      if (ctx.mark && ctx.mark[2] > 0) live.put('b_mark', mtx(ctx.mark[0], 0.015, ctx.mark[1], ctx.mark[2] * 3, 0, 0, 0.7 + ctx.mark[2] * 0.6), C0.set(0xffe0a0));
+      const gh = ctx.ghost; if (gh) {
+        const col = C0.set(gh.ok ? 0xb8ffb0 : 0xff8070), a = 0.06 + 0.02 * Math.sin(tm * 5); let n = gh.kind === 'tb' ? (gh.sh === 'rect' ? 'table_rect' : 'table_round') : 'deco_' + gh.id; live.put(n, mtx(gh.x, gh.y || a, gh.z, (gh.wy || 0) + (gh.r || 0) * HP, 0, 0, 1.02), col);
+        for (const q of gh.seats || []) live.put('stool', mtx(q[0], a, q[1], q[2] || 0), col);
+      }
+      grid.visible = !!ctx.place; if (ctx.place) {
+        const k = JSON.stringify([key.length, st.tb, st.pl]); if (k !== gridK) { gridK = k; drawGrid(); }
+        if (ctx.comfort) { const c = T.seatComfort(st, Lay); Lay.seats.forEach((q, i) => { const v = c[i] ? c[i].v : 0; live.put('b_seat', mtx(q.x, 0.6, q.z), C0.set(v >= 6 ? 0x80e070 : v >= 0 ? 0xe8c860 : 0xf06048)); }); }
+      }
+    }
+    /* 배치용 격자 */
+    const gcv = document.createElement('canvas'); gcv.width = 36 * 8; gcv.height = 22 * 8; const gtx = new THREE.CanvasTexture(gcv); gtx.magFilter = gtx.minFilter = THREE.NearestFilter; gtx.generateMipmaps = false;
+    const grid = new THREE.Mesh(new THREE.PlaneGeometry(18, 11).rotateX(-HP), new THREE.MeshBasicMaterial({ map: gtx, transparent: true, depthWrite: false, toneMapped: false })); grid.position.set(9, 0.035, 5.5); grid.visible = false; grid.renderOrder = 3; scene.add(grid); let gridK = '';
+    function drawGrid() { const g = gcv.getContext('2d'); g.clearRect(0, 0, 288, 176); for (let z = 0; z < 22; z++) for (let x = 0; x < 36; x++) { const b = Lay.blk[z * 36 + x]; g.fillStyle = b ? 'rgba(200,70,50,.16)' : 'rgba(250,226,170,.03)'; g.fillRect(x * 8 + 1, z * 8 + 1, 7, 7); g.fillStyle = 'rgba(255,232,190,.11)'; g.fillRect(x * 8, z * 8, 8, 1); g.fillRect(x * 8, z * 8, 1, 8); } gtx.needsUpdate = true; }
+
+    const cA = new THREE.Color(), cB = new THREE.Color();
+    function lights(dt, ctx) {
+      const day = st.ph === 'morn' ? 1 : W ? clamp(0.5 - W.t / (S.DUR || 180) * 1.7, 0, 0.5) : 0, k = 1 - Math.exp(-dt * 1.4), wet = st.ev === 'rain' || st.ev === 'storm';
+      dayF += ((wet ? day * 0.6 : day) - dayF) * k; nightF += ((st.ph === 'night' ? 1 : 0) - nightF) * k; partyF += ((W && W.party ? 1 : 0) - partyF) * k;
+      hemi.color.copy(cA.set(0x8c90b0)).lerp(cB.set(0xc8d0e0), dayF); hemi.groundColor.copy(cA.set(0x5a4038)).lerp(cB.set(0x8a6a50), dayF); hemi.intensity = 1.45 + dayF * 1.05 - nightF * 0.05;
+      sun.color.copy(cA.set(0x8c98d0)).lerp(cB.set(0xffe4b8), Math.min(1, dayF * 1.4)); sun.intensity = 0.75 + dayF * 1.7;
+      const beat = partyF * (0.12 * Math.max(0, Math.sin(tm * 7.5)));
+      PL.forEach((l, i) => { const s = slots[i]; if (!s) { l.intensity = 0; return; } const fl = 1 + Math.sin(tm * 11 + i * 2.1) * 0.05 + Math.sin(tm * 6.3 + i) * 0.05 + Math.sin(tm * 23 + i * 3) * 0.02, on = s.k === 'hearth' ? 0.08 + fireF * 1.05 : s.k === 'pot' ? 1 : s.k === 'lamp' ? 1 - nightF * 0.3 : 1; l.intensity = s.i * on * fl * (1 - dayF * (s.k === 'cand' || s.k === 'lamp' ? 0.8 : 0.35)) * (1 + partyF * 0.18 + beat); });
+      beams.forEach((b, i) => { b.material.opacity = dayF * (wet ? 0.05 : 0.2) * (0.9 + 0.1 * Math.sin(tm * 0.7 + i)); b.visible = dayF > 0.02; });
+      const u = gfx.u, cold = clamp(1 - fireF * 1.6, 0, 1) * (W ? 1 : 0); u.exp.value = 1.18 - dayF * 0.12 + nightF * 0.08; u.gain.value.setRGB(1 - cold * 0.07 + partyF * 0.03, 1 - cold * 0.02, 1 + cold * 0.09 - partyF * 0.03); u.vig.value = 0.36 - dayF * 0.14 + cold * 0.12; u.sat.value = 0.96 + partyF * 0.1 - cold * 0.18;
+      scene.background.copy(cA.set(0x0b0a14)).lerp(cB.set(0x7a98a8), dayF * 0.8); void ctx;
+    }
+
+    /* ======================= 사건 연출 ======================= */
+    function fx(f) {
+      const k = f[1], x = f[2], z = f[3], v = f[4];
+      if (k === 'full') { burst('b_drop', 10, x, 1.15, z, { c: 0xfff2d0, g: 5, T: 0.5, s: 1 }, 0.7, 1.8); pfx('pickups/collect-burst', x, 0.75, z + 0.2, { px: 1 / 64, fo: { palette: PFX ? PFX.paletteOf('gold') : null } }); }
+      else if (k === 'over') burst('b_drop', 14, x, 0.9, z, { c: 0xfff2d0, g: 6, T: 0.6, s: 1.3 }, 1, 1.4);
+      else if (k === 'perf') { puffs(8, 3.8, 1.1, 1.5, 0xfff0d8, 0.8); burst('b_ember', 12, 3.8, 1, 1.5, { c: 0xffd070, g: 2, T: 0.8, s: 1 }, 1, 1.6); }
+      else if (k === 'burn' || k === 'char') puffs(k === 'burn' ? 18 : 9, 3.8, 1.2, 1.4, 0x3e383c, 1.4);
+      else if (k === 'serve') puffs(3, x, 0.9, z, 0xfff0d8, 0.5);
+      else if (k === 'pay') burst('b_ember', clamp(3 + v / 6, 3, 10), x, 1.2, z, { c: 0xffd050, g: 6, T: 0.7, s: 1.2 }, 0.7, 2.2);
+      else if (k === 'stoke') { burst('b_ember', 26, 0.8, 0.5, 8.2, { c: 0xffa030, g: -0.4, T: 1.1, s: 1, dr: 1 }, 1.1, 1.6); puffs(5, 0.9, 0.5, 8.2, 0x6a5a54, 0.9); }
+      else if (k === 'partyOn') { for (let i = 0; i < 5; i++) burst('b_note', 5, 4 + i * 2.8, 1.4, 7, { c: 0xffd070, T: 1.8, s: 0.9 }, 0.8, 0.9); }
+      else if (k === 'toast') { burst('b_drop', 16, x, 1.35, z, { c: 0xfff0c8, g: 5, T: 0.7, s: 1.1 }, 1.1, 2.2); pfx('impacts/hit-spark', x, 1.35, z, { px: 1 / 60 }); }
+      else if (k === 'save' || k === 'bond') burst('b_ember', 22, x, 0.4, z, { c: 0xffd890, g: -0.5, T: 1.5, s: 1.1, sway: 0.08, dr: 1.5 }, 0.5, 0.8);
+      else if (k === 'brawl') { puffs(16, x, 0.5, z, 0xb8a898, 1.5); pfx('impacts/blunt-hit', x, 1.0, z + 0.3, { px: 1 / 44 }); }
+      else if (k === 'grab') { puffs(8, x, 0.4, z); pfx('impacts/hit-spark', x, 1.1, z + 0.2, { px: 1 / 56 }); }
+      else if (k === 'spill') burst('b_drop', 10, x, 0.3, z, { c: 0xd8a050, g: 6, T: 0.5, s: 1.2 }, 1, 1.3);
+      else if (k === 'mop' || k === 'wash') burst('b_puff', 5, x, 0.5, z, { c: 0xe8f0f4, T: 0.7, s: 0.5, g: 0.5 }, 0.5, 0.8);
+      else if (k === 'dump' || k === 'drop') puffs(4, x, 0.7, z, 0xc8b8a0, 0.6);
+      else if (k === 'escort' || k === 'calm') puffs(4, x, 1.2, z, 0xfff0d8, 0.5);
+      else if (k === 'done') puffs(5, 3.8, 1.2, 1.4, 0xfff0d8, 0.7);
+      else if (k === 'put') { puffs(10, x, 0.12, z, 0xa89078, 0.8); }
+    }
+    return {
+      scene, state, tick, fx, AC, ROOM, BEDS, get Lay() { return Lay; }, ppl, puffs, pfx, setBeds(b) { Object.assign(BEDS, b); }, HOLD, PACE,
+      info: () => ({ ppl: ppl.size, bits: PT.length, calls: gfx.R.info.render.calls }),
+      dispose() { for (const f of FXP.slice()) kill(f); fixed.dispose(); live.dispose(); for (const P of ppl.values()) P.A.dispose(); for (const k in spare) spare[k].forEach((a) => a.dispose()); ftex.dispose(); gtx.dispose(); },
+    };
+  }
+  G.TAVERN_WORLD = { make };
+})();

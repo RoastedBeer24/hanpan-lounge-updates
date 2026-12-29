@@ -1,0 +1,993 @@
+/* 여관 주인 — 저녁 영업 세계(순수 로직, DOM 없음 · 노드 시험 가능).
+   길찾기 · 손님(입장 · 자리 · 주문 · 기다림 · 식사 · 한 잔 더 · 소란 · 계산 · 객실 · 달음질) · 단골 · 따르기(누르고 있기) · 솥 · 찬장 · 화덕(익은 정도) · 난로 장작 · 흥
+   · 영업 중의 일(건배 제의 · 부상자 · 무전취식) · 설거지 · 쏟은 술 · 직원(사람 · AI 자리 · 고용 일꾼) · 결과(out) · 네트워크 묶기.
+   호스트(로컬)만 진행하고, 손님 기기는 묶은 값을 받아 그림. 홀 배치 계산은 tavern.js(T.layout). 약속: docs/TAVERN_R2_API.md */
+(function () {
+  'use strict';
+  const G = typeof window !== 'undefined' ? window : globalThis;
+  const T = G.TAVERN;
+  if (!T) throw new Error('tavern.js가 먼저 필요');
+  const { DR, DS, GU, GUEST, DRINK, DISH, EV, SEASONS, REG, RG, RM, MENU_P, clamp, prng, pickW, layout, cellOf, cid, DOOR, STAIRS, INJ, TABLES, BAR } = T;
+  const { CS, GX, GZ, WX, WZ } = T.GRID;
+  const DT = 1 / 30, DUR = 180, ARR_END = 0.84, LAST_CALL = 0.9;
+  const SPD_P = 2.7, SPD_G = 1.3, SPD_R = 1.9;
+  /* 따르기: 누르고 있는 시간 / T = 채움. tap초 안에 떼면 알아서 따르기(auto초), lo 아래는 덜 찬 잔, full~1.0 꽉 찬 잔, over를 넘으면 넘침 */
+  const POUR = { T: 1.15, tap: 0.18, lo: 0.6, full: 0.86, over: 1.13, auto: 1.2 };
+  /* 화덕: 다 익은 뒤 perf초까지 알맞음, ok초까지 보통, char초까지 겉이 탐, 그 뒤 숯 */
+  const OVEN = { perf: 5, ok: 14, char: 26 };
+  const FIRE = { start: 80, burn: 0.55, burnW: 0.8, log: 50, low: 30 };
+  const JOY = { start: 30, quick: 5, craft: 3, toast: 20, decay: 0.8, angry: -20, brawl: -30, on: 70, off: 45 };
+  const OPS = ['', 'pour', 'plate', 'cook', 'take', 'dump', 'wash', 'serve', 'calm', 'clear', 'mop', 'drop', 'treat', 'stoke', 'aid', 'grab'];
+  const OPI = {}; OPS.forEach((o, i) => { OPI[o] = i; });
+  const HOWS = ['', 'ok', 'angry', 'brawl', 'escort', 'none', 'close', 'run', 'save'];
+  const NPC = ['scullion', 'hand', 'cookhand', 'bouncer'];
+  const RUNNERS = { merc: 1, peddler: 1, guard: 1, hunter: 1 };
+  const dist = (ax, az, bx, bz) => Math.hypot(ax - bx, az - bz);
+
+  /* ======================= 길찾기 ======================= */
+  const NB = [[1, 0, 1], [-1, 0, 1], [0, 1, 1], [0, -1, 1], [1, 1, 1.414], [1, -1, 1.414], [-1, 1, 1.414], [-1, -1, 1.414]];
+  const walk = (blk, x, z) => { if (x < 0.15 || z < 0.15 || x > WX - 0.15 || z > WZ - 0.15) return false; const [ix, iz] = cellOf(x, z); return !blk[cid(ix, iz)]; };
+  function los(blk, x0, z0, x1, z1) {
+    const d = dist(x0, z0, x1, z1), n = Math.ceil(d / 0.2);
+    for (let i = 1; i < n; i++) { const t = i / n; if (!walk(blk, x0 + (x1 - x0) * t, z0 + (z1 - z0) * t)) return false; }
+    return true;
+  }
+  function findPath(Lay, x0, z0, x1, z1) {
+    const blk = Lay.blk;
+    if (los(blk, x0, z0, x1, z1)) return [[x1, z1]];
+    const [sx, sz] = cellOf(x0, z0), [gx, gz] = cellOf(x1, z1);
+    const N = GX * GZ, cost = new Float32Array(N).fill(1e9), prev = new Int32Array(N).fill(-1);
+    const s0 = cid(sx, sz), g0 = cid(gx, gz);
+    cost[s0] = 0;
+    const open = [s0];
+    let found = false;
+    while (open.length) {
+      let bi = 0; for (let i = 1; i < open.length; i++) if (cost[open[i]] < cost[open[bi]]) bi = i;
+      const cur = open[bi]; open[bi] = open[open.length - 1]; open.pop();
+      if (cur === g0) { found = true; break; }
+      const cx = cur % GX, cz = (cur / GX) | 0;
+      for (const [dx, dz, w] of NB) {
+        const nx = cx + dx, nz = cz + dz;
+        if (nx < 0 || nz < 0 || nx >= GX || nz >= GZ) continue;
+        const ni = cid(nx, nz);
+        if (blk[ni] && ni !== g0) continue;
+        if (dx && dz && (blk[cid(cx + dx, cz)] || blk[cid(cx, cz + dz)])) continue;
+        const nc = cost[cur] + w;
+        if (nc < cost[ni]) { if (cost[ni] >= 1e9) open.push(ni); cost[ni] = nc; prev[ni] = cur; }
+      }
+    }
+    if (!found) return null;
+    const cells = [];
+    for (let c = g0; c !== s0 && c >= 0; c = prev[c]) cells.push(c);
+    cells.reverse();
+    const pts = cells.map((c) => [((c % GX) + 0.5) * CS, (((c / GX) | 0) + 0.5) * CS]);
+    if (pts.length) pts[pts.length - 1] = [x1, z1];
+    // 줄이기: 보이는 가장 먼 점까지 건너뜀
+    const out = []; let ax = x0, az = z0, i = 0;
+    while (i < pts.length) {
+      let j = pts.length - 1;
+      while (j > i && !los(blk, ax, az, pts[j][0], pts[j][1])) j--;
+      out.push(pts[j]); ax = pts[j][0]; az = pts[j][1]; i = j + 1;
+    }
+    return out;
+  }
+
+  /* ======================= 세계 만들기 ======================= */
+  const itemCode = (it) => (it.c === 99 ? 300 + Math.min(9, it.m) * 10 + Math.min(9, it.p) : it.c * 10 + (it.q || 0));
+  const itemOf = (code) => (code >= 300 ? { c: 99, m: Math.floor((code - 300) / 10), p: code % 10 } : { c: Math.floor(code / 10), q: code % 10 });
+  const dCode = (r) => 1 + DR[r].i, fCode = (r) => 11 + DS[r].i;
+  const itemDef = (c) => (c < 11 ? DRINK[c - 1] : DISH[c - 11]);
+  const codeNm = (c) => itemDef(c).nm;
+  const AID = [dCode('herbal'), fCode('soup'), fCode('stew'), fCode('mushstew')];   // 부상자에게 줄 수 있는 것
+  function schedule(st, R) {
+    const E = T.expGuests(st), lv = T.lvOf(st.xp), ss = T.ssnOf(st), e = EV[st.ev];
+    const base = { farm: 3, merc: 2, pilg: 2, peddler: 2, guard: 1.6, hunter: 1.5, friar: 1.1, knight: 1.1, scholar: 1, envoy: 0.6 };
+    const w = {};
+    for (const g of GUEST) { const ex = e && e.mix && e.mix[g.id]; if (g.rep > lv && !ex) continue; w[g.id] = base[g.id] * g.sw[ss] * (ex ? 1 + ex * 1.5 : 1); }
+    const arr = []; let n = 0;
+    while (n < E) {
+      const u = R(), size = u < 0.45 ? 1 : u < 0.86 ? 2 : 3;
+      let t; do { t = R() * ARR_END; } while (R() > (t < 0.15 ? 0.35 + 4.3 * t : t < 0.62 ? 1 : Math.max(0.2, 1 - (t - 0.62) * 3.2)));
+      const t0 = pickW(R, w), tys = [];
+      for (let k = 0; k < size; k++) tys.push(R() < 0.8 ? t0 : pickW(R, w));
+      arr.push({ t: 2 + t * DUR, tys }); n += size;
+    }
+    // 단골: 저녁마다 한두 명(나가 있거나 앓아누운 이 빼고)
+    const rw = {}; for (const r of REG) { const q = st.reg[r.id]; if (r.rep <= lv && !q.away && !q.hurt) rw[r.id] = q.f >= 4 ? 0.6 : 1 + q.f * 0.25; }
+    let rn = R() < 0.45 + lv * 0.05 ? 2 : 1;
+    while (rn-- > 0 && Object.keys(rw).length) { const id = pickW(R, rw); delete rw[id]; arr.push({ t: 6 + R() * 0.6 * DUR, tys: [RG[id].ty], reg: RG[id].i + 1 }); }
+    arr.sort((a, b) => a.t - b.t);
+    // 영업 중의 일 1~3번
+    const ew = { toast: 1.2, hurt: 1, run: 1 }, evs = [], en = 1 + (R() < 0.6 ? 1 : 0) + (R() < 0.3 ? 1 : 0);
+    for (let i = 0; i < en; i++) {
+      const k = pickW(R, ew); ew[k] *= 0.25; const v = { k, t: 28 + (i + R() * 0.8) * (108 / en) };
+      if (k === 'hurt') { const ids = Object.keys(rw); if (ids.length && R() < 0.4) { const id = ids[Math.floor(R() * ids.length)]; delete rw[id]; v.reg = RG[id].i + 1; v.ty = GU[RG[id].ty].i; } else { v.reg = 0; v.ty = GU[['merc', 'guard', 'hunter', 'peddler'][Math.floor(R() * 4)]].i; } }
+      evs.push(v);
+    }
+    arr.evs = evs.sort((a, b) => a.t - b.t);
+    return arr;
+  }
+  function newChar(s, x, z, kind) { return { s, kind: kind || '', x, z, yaw: Math.PI, path: null, tgt: null, carry: [], busy: null, think: 0, task: null, ix: x, iz: z, mv: 0, rq: 0, up: 0, al: 0 }; }
+  function openNear(Lay, x, z) {   // 막힌 자리면 가장 가까운 트인 칸
+    const [ix, iz] = cellOf(x, z); if (Lay.reach[cid(ix, iz)]) return [x, z];
+    let b = [DOOR.x, DOOR.z], bd = 1e9;
+    for (let c = 0; c < GX * GZ; c++) if (Lay.reach[c]) { const cx = ((c % GX) + 0.5) * CS, cz = (((c / GX) | 0) + 0.5) * CS, d = dist(cx, cz, x, z); if (d < bd) { bd = d; b = [cx, cz]; } }
+    return b;
+  }
+  function makeWorld(st, opt) {
+    opt = opt || {};
+    const Lay = layout(st), R = prng((st.sv ^ 0x9e3779b9) >>> 0), e = EV[st.ev], arr = schedule(st, R), win = T.ssnOf(st) === 3;
+    const W = {
+      st, Lay, R, rnd: opt.host === false ? Math.random : prng((st.sv + 7) >>> 0), t: 0, dur: DUR, host: opt.host !== false,
+      ch: [], np: [], g: [], gid: 1, arr, ai: 0, evs: arr.evs, ei: 0,
+      ck: st.ck.slice(0, T.caskCap(st)).map((c) => (c ? { r: c.r, sv: c.sv, q: T.cQ(st, c), rd: T.cReady(c) ? 1 : 0 } : null)),
+      dish: {}, ov: Array(T.ovenCap(st)).fill(null), tub: { m: 0, p: 0 }, mug: T.mugCap(st), plate: T.plateCap(st), sp: [], spid: 1,
+      cap: T.carryCap(st), comf: T.comfort(st), amb: T.ambience(st), clean: st.clean, rowM: (e && e.row ? e.row : 1) * (T.hasPerk(st, 'lance') ? 0.7 : 1), reM: e && e.re ? e.re : 1,
+      roomM: SEASONS[T.ssnOf(st)].room * (e && e.room ? e.room : 1), lv: T.lvOf(st.xp),
+      fire: FIRE.start, wood: st.inv.wood || 0, burn: (win ? FIRE.burnW : FIRE.burn) * (T.hasPerk(st, 'lamp') ? 0.75 : 1), joy: JOY.start, party: 0, joyDn: JOY.decay * (T.hasPerk(st, 'bard') ? 0.6 : 1),
+      menu: {}, beds: st.rooms.map((k) => ({ kind: k, cap: RM[k].cap, used: 0 })), sleep: [], toast: null, inj: null, runArm: 0, alN: 0, alT: -9,
+      inc: 0, tip: 0, xp: 0, xpM: T.FAMEM[st.n - 1] || 1, served: 0, lost: 0, angry: 0, roomReq: 0, brk: 0, brawl: 0, burnt: 0, moodSum: 0, moodN: 0, srv: Array(st.n).fill(0),
+      full: 0, perf: 0, toasts: 0, save: 0, grab: 0, runLost: 0, joyMax: 0, partyT: 0, woodUsed: 0, regs: {}, last: 0,
+      fx: [], fxid: 1, done: false, top: {},
+    };
+    for (const d of DISH) { W.dish[d.id] = T.dishStock(st, d.id); W.menu[fCode(d.id)] = T.menuOf(st, d.id); }
+    for (const d of DRINK) W.menu[dCode(d.id)] = T.menuOf(st, d.id);
+    // 앓아누운 단골이 먼저 자리를 차지
+    for (const r of REG) if (st.reg[r.id].hurt) { const i = W.beds.findIndex((b) => b.used < b.cap); if (i >= 0) { W.beds[i].used++; W.sleep.push([i, '@' + r.id, 0]); } }
+    // 직원 자리(사람 · AI): 계산대 뒤 · 홀에 나눠 섬
+    const put = (s, p, kind) => { const q = openNear(Lay, p[0], p[1]); return newChar(s, q[0], q[1], kind); };
+    const spots = [[9.0, 1.75], [5.4, 3.6], [10.4, 4.2], [2.6, 2.6]];
+    for (let s = 0; s < st.n; s++) W.ch.push(put(s, spots[s % 4]));
+    // 고용 일꾼
+    const npSpot = { scullion: [1.75, 6.3], hand: [14.2, 3.9], cookhand: [3.8, 1.85], bouncer: [16.6, 10.1] };
+    for (const k of NPC) if (st.staff.includes(k)) W.np.push(put(-1, npSpot[k], k));
+    return W;
+  }
+  function fx(W, k, x, z, v) { W.fx.push([W.fxid++, k, Math.round(x * 10) / 10, Math.round(z * 10) / 10, v == null ? 0 : v, W.t]); if (W.fx.length > 40) W.fx.splice(0, W.fx.length - 40); }
+  function joy(W, v) { W.joy = clamp(W.joy + v, 0, 100); }
+  /* 명성은 자리 수에 맞춰 환산(손님이 적은 만큼 더) — 혼자여도 넷이어도 같은 목표 */
+  function fame(W, v, x, z) { W.xp += v * W.xpM; if (x != null) fx(W, 'fame', x, z, v); }
+  function alert(W) { W.alN++; W.alT = W.t; }   // AI 직원이 하던 걸음을 멈추고 다시 생각하게
+  const ovenStage = (o) => { if (!o || o.t < o.T) return 0; const d = o.t - o.T; return d <= OVEN.perf ? 1 : d <= OVEN.ok ? 2 : 3; };
+
+  /* ======================= 수요 세기 ======================= */
+  function pending(W, code) { let n = W.inj && W.inj.code === code ? 1 : 0; for (const g of W.g) if (g.st === 2) for (const c of g.want) if (c === code) n++; return n; }
+  function carried(W, code, skip) { let n = 0; for (const c of W.ch) if (c !== skip) { for (const it of c.carry) if (it.c === code) n++; if (c.busy && c.busy.op === 'pour' && !c.busy.done && c.busy.code === code) n++; } for (const c of W.np) for (const it of c.carry) if (it.c === code) n++; return n; }
+  function cooking(W, code) { let n = 0; if (code >= 11) for (const o of W.ov) if (o && 11 + DS[o.r].i === code) n++; return n; }
+  function claimed(W, code, skip) { let n = 0; for (const c of W.ch) if (c !== skip && c.task && c.task.code === code) n++; for (const c of W.np) if (c !== skip && c.task && c.task.code === code) n++; return n; }
+  function stockOf(W, code) {
+    if (code < 11) { let s = 0; const r = DRINK[code - 1].id; for (const c of W.ck) if (c && c.rd && c.r === r) s += c.sv; return s; }
+    return W.dish[DISH[code - 11].id] || 0;
+  }
+  const avail = (W, code) => stockOf(W, code) + carried(W, code) + cooking(W, code) - pending(W, code);
+  const need = (W, code, me) => pending(W, code) - carried(W, code) - cooking(W, code) - claimed(W, code, me);
+  function urg(W, code) { let u = W.inj && W.inj.code === code ? 1.2 : 0; for (const g of W.g) if (g.st === 2 && g.want.includes(code)) u = Math.max(u, 1 - g.pat / g.pat0 + (W.toast && W.toast.ids.includes(g.id) && W.toast.code === code ? 0.6 : 0)); return u; }
+
+  /* ======================= 손님 ======================= */
+  const seatOf = (W, g) => (g.seat >= 0 ? W.Lay.seats[g.seat] : null);
+  const comfAt = (W, g) => { const s = seatOf(W, g); return W.comf + (s ? s.c : 0) - (W.fire < FIRE.low ? 6 : 0); };   // 홀 + 자리 편안함
+  function seatGroup(W, k) {
+    const L = W.Lay, tbs = [];
+    for (const tb of L.tbs) {
+      const free = tb.seats.filter((i) => L.seats[i].g < 0 && !L.seats[i].brk);
+      if (tb.bar) { if (k === 1 && free.length) tbs.push({ tb, free, sc: 1 + W.rnd() * 0.5 - (tb.dm + tb.dp ? 1.5 : 0) }); continue; }
+      if (free.length < k) continue;
+      const used = tb.seats.length - free.length;
+      tbs.push({ tb, free, sc: 3 + W.rnd() - (tb.dm + tb.dp ? 2.2 : 0) - used * 0.8 - (free.length - k) * 0.15 + L.seats[free[0]].c * 0.05 });
+    }
+    if (!tbs.length) return null;
+    tbs.sort((a, b) => b.sc - a.sc);
+    return tbs[0].free.slice().sort((a, b) => L.seats[b].c - L.seats[a].c).slice(0, k);
+  }
+  function newGuest(W, ty, gp, x, z, reg) {
+    return { id: W.gid++, ty, reg: reg || 0, gp, x, z, yaw: -Math.PI / 2, st: 0, seat: -1, path: null, t: 0, want: [], got: [], pat: 1, pat0: 1, rowdy: 0, rt: 0, drinks: 0, dishes: 0, room: 0, calm: 0, frac: [], q: [], seen: 0, spills: [], round: 0, how: '', cheer: 0, nofav: 0, owe: 0, mv: 0 };
+  }
+  function spawnGroup(W, a) {
+    const gp = W.gid, seats = seatGroup(W, a.tys.length);
+    a.tys.forEach((ty, k) => {
+      const g = newGuest(W, GU[ty].i, gp, DOOR.x + 0.4, DOOR.z + (k - 1) * 0.35, a.reg);
+      if (seats) { g.seat = seats[k]; W.Lay.seats[g.seat].g = g.id; g.path = findPath(W.Lay, g.x, g.z, W.Lay.seats[g.seat].x, W.Lay.seats[g.seat].z); }
+      W.g.push(g);
+    });
+    fx(W, 'door', DOOR.x, DOOR.z);
+    if (a.reg) { regNote(W, a.reg).seen = 1; fx(W, 'regIn', DOOR.x, DOOR.z, a.reg); }
+  }
+  const regNote = (W, reg) => { const id = REG[reg - 1].id; return W.regs[id] || (W.regs[id] = { seen: 0, up: 0 }); };
+  const onMenu = (W, code) => W.menu[code] > 0 && avail(W, code) > 0;
+  function chooseWant(W, g, kind) {
+    const D = GUEST[g.ty], pref = kind === 'd' ? D.dr : D.fd, list = kind === 'd' ? DRINK : DISH, code0 = kind === 'd' ? 1 : 11, w = {};
+    if (g.reg) { const q = REG[g.reg - 1], code = kind === 'd' ? dCode(q.dr) : fCode(q.fd); if (onMenu(W, code) && !g.want.includes(code)) return code; }
+    let n = 0;
+    for (const r in pref) { const code = kind === 'd' ? dCode(r) : fCode(r); if (onMenu(W, code)) { w[code] = pref[r]; n++; } }
+    list.forEach((x, i) => { if (x.sp && onMenu(W, code0 + i)) { w[code0 + i] = D.w >= 1.3 ? 3 : 1.4; n++; } });   // 특선은 누구나 솔깃함
+    if (n) return +pickW(W.rnd, w);
+    if (W.rnd() < 0.6) { const any = list.map((x, i) => code0 + i).filter((c) => onMenu(W, c)); if (any.length) return any[Math.floor(W.rnd() * any.length)]; }
+    return 0;
+  }
+  function order(W, g, first) {
+    const D = GUEST[g.ty]; g.want = [];
+    const lastCall = W.t > W.dur * LAST_CALL;
+    if (first) {
+      const favs = Object.keys(D.dr).map(dCode).concat(Object.keys(D.fd).map(fCode)); if (g.reg) favs.push(dCode(REG[g.reg - 1].dr), fCode(REG[g.reg - 1].fd));
+      if (!favs.some((c) => W.menu[c] > 0 && stockOf(W, c) + cooking(W, c) > 0)) g.nofav = 1;
+      if (g.reg || W.rnd() < D.pd) { const c = chooseWant(W, g, 'd'); if (c) g.want.push(c); }
+      if (g.reg || W.rnd() < D.pf) { const c = chooseWant(W, g, 'f'); if (c) g.want.push(c); }
+      if (!g.want.length && W.rnd() < 0.7) { const c = chooseWant(W, g, W.rnd() < 0.5 ? 'd' : 'f') || chooseWant(W, g, 'd') || chooseWant(W, g, 'f'); if (c) g.want.push(c); }
+    } else if (!lastCall) { const c = chooseWant(W, g, 'd'); if (c) g.want.push(c); }
+    if (g.want.length) {
+      g.pat = g.pat0 = patOf(W, g) * (first ? 1 : 0.85); g.st = 2; g.round++;
+      return true;
+    }
+    return false;
+  }
+  const patOf = (W, g) => { const D = GUEST[g.ty]; return D.pat * (1 + clamp(comfAt(W, g) * 0.02, -0.15, 0.35)) * (D.fus ? 0.95 : 1) * (g.reg ? 1.15 : 1); };
+  function freeSeat(W, g) { if (g.seat >= 0) { const s = W.Lay.seats[g.seat]; if (s.g === g.id) s.g = -1; } }
+  const exitPath = (W, g, tgt) => findPath(W.Lay, g.x, g.z, tgt.x, tgt.z) || [[tgt.x, tgt.z]];
+  function billOf(g) { let b = 0; for (const it of g.got) b += itemDef(it.c).p * T.QM[it.q || 2] * (it.pm || 1); return Math.round(b); }
+  function clearPlates(W, g) { const s = seatOf(W, g); if (s) { const tb = W.Lay.tbs[s.tb]; tb.dm += g.drinks; tb.dp += g.dishes; } }
+  /* 흡족함 0~1 */
+  function moodOf(W, g) {
+    const D = GUEST[g.ty], avg = (a, d) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : d), s = seatOf(W, g), comf = comfAt(W, g);
+    const fr = avg(g.frac, 0.5), q = avg(g.q, 2);
+    const pm = avg(g.got.map((it) => (it.pm < 1 ? 0.08 : it.pm > 1 ? (D.fus && it.q >= 4 ? 0 : -0.1) : 0)), 0);
+    const nearSpill = s && W.sp.some((p) => dist(p.x, p.z, s.x, s.z) < 2.2);
+    return clamp(0.22 + 0.42 * fr + 0.08 * (q - 2) * (1 + D.fus) + 0.012 * comf * (1 + D.fus * 0.6) + 0.008 * W.amb + pm + (g.got.some((it) => itemDef(it.c).sp) ? 0.06 : 0) - (g.nofav ? 0.08 : 0)
+      - (g.dirtyAt ? 0.14 : 0) - (nearSpill ? 0.1 : 0) - (W.clean < 50 ? 0.12 : 0) - (g.seen ? 0.22 : 0) - D.fus * 0.07, 0, 1);
+  }
+  /* 방: 바라는 방 → 한 단계 아래(값 0.7배 · 흡족함 깎임) → 남는 더 좋은 방(제 값만) */
+  const TIER = { dorm: 0, twin: 1, single: 2 };
+  function takeRoom(W, D) {
+    const w = TIER[D.rm]; if (w == null) return null;
+    const find = (k) => W.beds.findIndex((b) => TIER[b.kind] === k && b.used < b.cap);
+    let i = find(w); if (i >= 0) return { i, p: T.roomPrice(W.st, D.rm), low: 0 };
+    if (w > 0 && (i = find(w - 1)) >= 0) return { i, p: Math.max(1, Math.round(T.roomPrice(W.st, W.beds[i].kind) * 0.7)), low: 1 };
+    for (let k = w + 1; k < 3; k++) if ((i = find(k)) >= 0) return { i, p: T.roomPrice(W.st, D.rm), low: 0 };
+    return null;
+  }
+  function leave(W, g, how) {
+    // how: 'ok' 계산하고 떠남 · 'angry' 화나서 · 'brawl' 싸움 · 'escort' 내보냄 · 'none' 시킬 것 없음 · 'close' 마감
+    const D = GUEST[g.ty], base = billOf(g), tw = D.w * (g.reg ? 1.2 : 1);
+    if (how === 'ok' && W.runArm && g.got.length && !g.reg && RUNNERS[D.id] && g.seat >= 0) {   // 값을 안 내고 달아남
+      W.runArm = 0; clearPlates(W, g); freeSeat(W, g); g.st = 7; g.t = 0.9; g.owe = base; g.want = []; g.rowdy = 0; g.how = 'run'; g.path = exitPath(W, g, DOOR);
+      fx(W, 'sneak', g.x, g.z, g.id); return;
+    }
+    clearPlates(W, g);
+    g.how = how;
+    if (how === 'ok' || how === 'close' || how === 'escort') {
+      if (g.got.length) {
+        let m = moodOf(W, g); if (how === 'escort') m = Math.min(m, 0.2);
+        const tip = how === 'escort' ? 0 : Math.round(base * (0.04 + 0.32 * m) * tw * (W.party ? 1.25 : 1));
+        W.inc += base; W.tip += tip; W.served++; W.moodSum += m; W.moodN++;
+        let xp = how === 'escort' ? 0 : m >= 0.25 ? 1 + Math.round(m * 3) : 0;
+        W.top[D.id] = (W.top[D.id] || 0) + 1;
+        const s = seatOf(W, g); if (s) fx(W, 'pay', s.x, s.z, base + tip);
+        // 객실
+        if (how === 'ok' && !g.reg && W.t > W.dur * 0.42 && W.rnd() < D.room * W.roomM * (1 + W.comf * 0.02) * clamp(m + 0.4, 0.5, 1.2)) {
+          W.roomReq++; const r = takeRoom(W, D);
+          if (r) { g.room = 1; W.beds[r.i].used++; W.sleep.push([r.i, D.id, r.p]); if (r.low) xp = Math.max(0, xp - 1); fx(W, 'up', STAIRS.x, STAIRS.z, r.i); }
+        }
+        fame(W, xp);
+      } else W.lost++;
+    } else if (how === 'angry' || how === 'brawl') {
+      if (g.got.length && how === 'angry') { W.inc += base; fx(W, 'pay', g.x, g.z, base); }
+      W.angry++; if (!g.got.length) W.lost++; joy(W, how === 'angry' ? JOY.angry : 0);
+      fx(W, 'angry', g.x, g.z); fame(W, -3, g.x, g.z);
+    } else if (how === 'none') { W.lost++; fame(W, -1); }
+    freeSeat(W, g);
+    g.st = g.room ? 5 : 4; g.want = []; g.rowdy = 0;
+    g.path = exitPath(W, g, g.room ? STAIRS : DOOR);
+  }
+  function moveAlong(W, o, spd, dt) {
+    if (!o.path || !o.path.length) return true;
+    let rem = spd * dt;
+    while (rem > 0 && o.path.length) {
+      const p = o.path[0], dx = p[0] - o.x, dz = p[1] - o.z, d = Math.hypot(dx, dz);
+      if (d > 1e-4) { const tgt = Math.atan2(dx, dz); let dy = tgt - o.yaw; dy = Math.atan2(Math.sin(dy), Math.cos(dy)); o.yaw += clamp(dy, -12 * dt, 12 * dt); }
+      if (d <= rem) { o.x = p[0]; o.z = p[1]; o.path.shift(); rem -= d; }
+      else { o.x += dx / d * rem; o.z += dz / d * rem; rem = 0; }
+    }
+    o.mv = 1;
+    return !o.path.length;
+  }
+  function slowAt(W, x, z) { for (const p of W.sp) if (dist(p.x, p.z, x, z) < 0.55) return 0.6; return 1; }
+  function guestTick(W, g, dt) {
+    const D = GUEST[g.ty];
+    g.mv = 0;
+    if (g.st === 0) {
+      if (g.seat < 0) {
+        g.t += dt;
+        if (Math.floor(g.t / 0.5) !== Math.floor((g.t - dt) / 0.5)) {
+          const s = seatGroup(W, 1);
+          if (s) { g.seat = s[0]; W.Lay.seats[g.seat].g = g.id; g.path = findPath(W.Lay, g.x, g.z, W.Lay.seats[g.seat].x, W.Lay.seats[g.seat].z); }
+        }
+        if (g.seat < 0) { if (g.x > DOOR.x - 0.6) { g.x -= dt * 0.6; g.mv = 1; } if (g.t > 9) { W.lost++; fame(W, -1); g.st = 4; g.how = 'none'; g.path = [[DOOR.x, DOOR.z]]; fx(W, 'angry', g.x, g.z); } return; }
+      }
+      if (!g.path) { const s = W.Lay.seats[g.seat]; g.path = exitPath(W, g, s); }
+      if (moveAlong(W, g, SPD_G * slowAt(W, g.x, g.z), dt)) {
+        const s = W.Lay.seats[g.seat], tb = W.Lay.tbs[s.tb];
+        g.x = s.x; g.z = s.z; g.yaw = s.yaw; g.st = 1; g.t = 1.0 + W.rnd() * 0.6; g.dirtyAt = tb.dm + tb.dp > 0 ? 1 : 0;
+      }
+      return;
+    }
+    if (g.st === 1) { g.t -= dt; if (g.t <= 0) { if (!order(W, g, true)) leave(W, g, 'none'); } return; }
+    if (g.st === 2) {
+      let drain = W.fire < FIRE.low ? 1.15 : 1;
+      if (W.g.some((o) => o.rowdy && o !== g && dist(o.x, o.z, g.x, g.z) < 3)) { drain *= 1.6; g.seen = Math.max(g.seen, 0.5); }
+      if (W.sp.some((p) => dist(p.x, p.z, g.x, g.z) < 2)) drain *= 1.15;
+      g.pat -= dt * drain;
+      if (g.rowdy) rowdyTick(W, g, dt);
+      if (g.st === 2 && g.pat <= 0) leave(W, g, 'angry');
+      return;
+    }
+    if (g.st === 3) {
+      g.t -= dt;
+      for (const sp of g.spills) if (sp > 0 && g.t < sp) { addSpill(W, g); g.spills = g.spills.map((v) => (v === sp ? 0 : v)); }
+      if (g.rowdy) rowdyTick(W, g, dt);
+      if (g.st !== 3) return;
+      if (g.t <= 0) {
+        if (g.drinks < 3 && W.t < W.dur * LAST_CALL && W.rnd() < D.re * W.reM * (W.party ? 1.2 : 1) && order(W, g, false)) return;
+        leave(W, g, 'ok');
+      }
+      return;
+    }
+    if (g.st === 7) {
+      if (g.t > 0) { g.t -= dt; if (g.t <= 0) { fx(W, 'run', g.x, g.z, g.id); alert(W); } return; }
+      if (moveAlong(W, g, SPD_R * slowAt(W, g.x, g.z), dt)) {
+        const bn = W.np.some((c) => c.kind === 'bouncer'), p = (bn ? 0.5 : 0) + (T.hasPerk(W.st, 'shield') ? 0.4 : 0);
+        if (W.rnd() < p) { W.grab++; W.inc += g.owe; W.served++; fx(W, 'block', g.x, g.z, g.owe); fame(W, 1, g.x, g.z); }
+        else { W.runLost++; W.lost++; fx(W, 'runAway', g.x, g.z, g.owe); }
+        g.st = 6;
+      }
+      return;
+    }
+    if (g.st === 4 || g.st === 5) { if (moveAlong(W, g, SPD_G * (g.how === 'angry' ? 1.35 : 1.1), dt)) g.st = 6; }
+  }
+  function spillAt(W, x0, z0, r0) {
+    if (W.sp.length >= 10) return false;
+    for (let k = 0; k < 8; k++) {
+      const a = W.rnd() * Math.PI * 2, r = r0 + W.rnd() * 0.7, x = x0 + Math.sin(a) * r, z = z0 + Math.cos(a) * r, [ix, iz] = cellOf(x, z);
+      if (x > 0.2 && z > 0.2 && x < WX - 0.2 && z < WZ - 0.2 && W.Lay.reach[cid(ix, iz)] && !W.sp.some((p) => dist(p.x, p.z, x, z) < 0.6)) { W.sp.push({ id: W.spid++, x, z }); fx(W, 'spill', x, z); return true; }
+    }
+    return false;
+  }
+  const addSpill = (W, g) => spillAt(W, g.x, g.z, 0.6);
+  function rowdyTick(W, g, dt) {
+    g.rt -= dt;
+    if (g.rt > 0) return;
+    // 싸움
+    W.brawl++; joy(W, JOY.brawl); fx(W, 'brawl', g.x, g.z);
+    if (g.seat >= 0) { W.Lay.seats[g.seat].brk = 1; W.brk++; }
+    addSpill(W, g);
+    for (const o of W.g) {
+      if (o === g || o.st < 1 || o.st > 3) continue;
+      if (dist(o.x, o.z, g.x, g.z) < 2.6) { o.seen = 1; if (W.rnd() < 0.5) leave(W, o, 'brawl'); }
+    }
+    leave(W, g, 'brawl');
+  }
+
+  /* ======================= 영업 중의 일 ======================= */
+  function startToast(W) {
+    const tbs = [];
+    for (const tb of W.Lay.tbs) {
+      if (tb.bar) continue;
+      const gs = W.g.filter((g) => tb.seats.includes(g.seat) && g.st >= 1 && g.st <= 3 && !g.rowdy && (g.st !== 2 || g.pat > 8)); if (gs.length < 2) continue;
+      const w = {}; DRINK.forEach((d, i) => { const c = i + 1; if (W.menu[c] > 0 && avail(W, c) >= gs.length) w[c] = 1 + gs.reduce((a, g) => a + (GUEST[g.ty].dr[d.id] || 0), 0); });
+      if (Object.keys(w).length) tbs.push({ tb, gs, w });
+    }
+    if (!tbs.length) return false;
+    const p = tbs[Math.floor(W.rnd() * tbs.length)], code = +pickW(W.rnd, p.w);
+    for (const g of p.gs) { if (g.st !== 2) { g.want = []; g.pat0 = patOf(W, g); g.pat = g.pat0; } if (!g.want.includes(code)) g.want.push(code); g.pat = Math.max(g.pat, Math.min(g.pat0, 26)); g.st = 2; }
+    W.toast = { tb: p.tb.i, code, left: 22, T: 22, ids: p.gs.map((g) => g.id), n: p.gs.length };
+    fx(W, 'toastAsk', p.tb.x, p.tb.z, code); alert(W);
+    return true;
+  }
+  function toastTick(W, dt) {
+    const q = W.toast; if (!q) return; const tb = W.Lay.tbs[q.tb];
+    q.left -= dt;
+    if (q.ids.some((id) => { const g = W.g.find((o) => o.id === id); return !g || g.st !== 2; }) || q.left <= 0) { fx(W, 'toastFail', tb.x, tb.z); W.toast = null; }
+  }
+  function toastServed(W, g, code) {
+    const q = W.toast; if (!q || q.code !== code || !q.ids.includes(g.id)) return;
+    q.ids = q.ids.filter((id) => id !== g.id);
+    if (q.ids.length) return;
+    const tb = W.Lay.tbs[q.tb]; W.toast = null; W.toasts++;
+    for (const o of W.g) if (tb.seats.includes(o.seat) && o.st >= 1 && o.st <= 3) { o.cheer = W.t + 4; if (o.st === 3) o.t = Math.max(o.t, 4.5); }
+    joy(W, JOY.toast); fx(W, 'toast', tb.x, tb.z, q.n); fame(W, 3, tb.x, tb.z);
+  }
+  function startHurt(W, v) {
+    W.inj = { x: INJ.x, z: INJ.z, left: 45, T: 45, ty: v.ty, reg: v.reg, code: 0, ct: 0 };
+    if (v.reg) { const q = regNote(W, v.reg); q.hurt = 1; }
+    fx(W, 'hurt', INJ.x, INJ.z, v.reg); alert(W);
+  }
+  function injTick(W, dt) {
+    const q = W.inj; if (!q) return;
+    q.left -= dt; q.ct -= dt;
+    if (q.ct <= 0) {   // 직원들이 가지러 갈 것: 이미 든 것 → 가장 넉넉한 것
+      q.ct = 0.5; let b = 0, bs = 0; for (const c of AID) { const s = carried(W, c) * 20 + Math.min(12, stockOf(W, c)); if (s > bs) { bs = s; b = c; } } q.code = b;
+    }
+    if (q.left <= 0) { W.inj = null; fx(W, 'saveFail', q.x, q.z); fame(W, -2, q.x, q.z); }
+  }
+  function evTick(W, dt) {
+    while (W.ei < W.evs.length && W.evs[W.ei].t <= W.t) {
+      const v = W.evs[W.ei];
+      if (v.k === 'toast') { if (W.toast) break; if (!startToast(W)) { if (W.t < Math.min(v.t + 40, W.dur * 0.86)) break; } }
+      else if (v.k === 'hurt') startHurt(W, v);
+      else W.runArm = 1;
+      W.ei++;
+    }
+    toastTick(W, dt); injTick(W, dt);
+    // 난로 · 흥
+    const f0 = W.fire; W.fire = Math.max(0, W.fire - W.burn * dt); if (f0 >= FIRE.low && W.fire < FIRE.low) fx(W, 'low', W.Lay.S.hearth.x, W.Lay.S.hearth.z);
+    W.joy = Math.max(0, W.joy - W.joyDn * dt); W.joyMax = Math.max(W.joyMax, W.joy);
+    if (!W.party && W.joy >= JOY.on) { W.party = 1; fx(W, 'partyOn', 9, 6); } else if (W.party && W.joy < JOY.off) { W.party = 0; fx(W, 'partyOff', 9, 6); }
+    if (W.party) W.partyT += dt;
+  }
+
+  /* ======================= 쓰기(행동) ======================= */
+  function nearestSpot(spots, x, z) { let b = spots[0], bd = 1e9; for (const p of spots) { const d = dist(p[0], p[1], x, z); if (d < bd) { bd = d; b = p; } } return b; }
+  const boxAt = (x, z, r) => ({ x0: x - r, x1: x + r, z0: z - r, z1: z + r, x, z, spots: [[x, z]] });
+  function targetPos(W, id) {
+    const L = W.Lay;
+    if (L.S[id]) return L.S[id];
+    if (id === 'inj') { const q = W.inj; return q ? Object.assign(boxAt(q.x, q.z, 0.4), { spots: [[q.x - 0.7, q.z], [q.x, q.z + 0.7], [q.x, q.z - 0.7]].filter((p) => walk(L.blk, p[0], p[1])).concat([[q.x, q.z]]) }) : null; }
+    if (id[0] === 't') return L.tbs[+id.slice(1)] || null;
+    if (id[0] === 's') { const p = W.sp.find((q) => q.id === +id.slice(1)); return p ? boxAt(p.x, p.z, 0.3) : null; }
+    if (id[0] === 'g') { const g = W.g.find((q) => q.id === +id.slice(1) && q.st === 7); return g ? boxAt(g.x, g.z, 0.25) : null; }
+    return null;
+  }
+  function spotsOf(W, id) { const t = targetPos(W, id); return t ? t.spots || [[t.x, t.z]] : null; }
+  function edgeDist(t, x, z) { const dx = Math.max(t.x0 - x, 0, x - t.x1), dz = Math.max(t.z0 - z, 0, z - t.z1); return Math.hypot(dx, dz); }
+  const dishesAt = (st) => DISH.filter((d) => d.st === st);
+  /* 이 자리(c)가 대상(id)을 쓰면 무슨 일이 되는지: {op, T, lbl, ...} 또는 {no: '이유', lbl} */
+  function opFor(W, c, id, ai) {
+    const full = c.carry.length >= W.cap, hasDirty = c.carry.some((it) => it.c === 99);
+    const L = W.Lay;
+    if (id === 'hearth') {
+      if (W.wood <= 0) return { no: '장작 없음', lbl: '난로' };
+      if (W.fire > 92) return { no: '불이 넉넉함', lbl: '난로' };
+      return { op: 'stoke', T: 1.0, lbl: '장작 넣기' };
+    }
+    if (id === 'inj') {
+      if (!W.inj) return null;
+      const it = c.carry.find((q) => AID.includes(q.c)); if (!it) return { no: '약초술 · 수프 · 스튜가 필요', lbl: '쓰러진 모험가' };
+      return { op: 'aid', T: 0.8, lbl: codeNm(it.c) + ' 먹이기', code: it.c };
+    }
+    if (id[0] === 'g') { const g = W.g.find((q) => q.id === +id.slice(1) && q.st === 7); return g ? { op: 'grab', T: 0.5, lbl: '붙잡기', gid: g.id } : null; }
+    if (id[0] === 'k') {
+      const i = +id.slice(1), ck = W.ck[i];
+      if (!ck) return { no: '빈 통', lbl: (i + 1) + '번 통' };
+      const nm = DR[ck.r].nm;
+      if (!ck.rd) return { no: '발효 중', lbl: (i + 1) + '번 통 · ' + nm };
+      if (ck.sv <= 0) return { no: '바닥남', lbl: (i + 1) + '번 통 · ' + nm };
+      if (full || hasDirty) return { no: hasDirty ? '빈 그릇을 든 채' : '손이 가득', lbl: nm + ' 따르기' };
+      if (W.mug <= 0) return { no: '깨끗한 잔 없음', lbl: nm + ' 따르기' };
+      return { op: 'pour', T: POUR.auto, lbl: nm + ' 따르기', code: dCode(ck.r) };
+    }
+    if (id === 'pot' || id === 'board') {
+      const list = dishesAt(id).filter((d) => W.dish[d.id] > 0);
+      if (!list.length) return { no: '담을 음식 없음', lbl: id === 'pot' ? '솥' : '찬장' };
+      list.sort((a, b) => (need(W, fCode(b.id), c) - need(W, fCode(a.id), c)) || (W.dish[b.id] - W.dish[a.id]));
+      const d = list[0];
+      if (ai && need(W, fCode(d.id), c) <= 0) return { no: '주문 없음', lbl: d.nm + ' 담기' };
+      if (full || hasDirty) return { no: hasDirty ? '빈 그릇을 든 채' : '손이 가득', lbl: d.nm + ' 담기' };
+      if (W.plate <= 0) return { no: '깨끗한 접시 없음', lbl: d.nm + ' 담기' };
+      return { op: 'plate', T: 0.7, lbl: d.nm + ' 담기', r: d.id, code: fCode(d.id) };
+    }
+    if (id === 'oven') {
+      // 꺼내기: 가장 오래 둔 것부터
+      let di = -1; W.ov.forEach((o, i) => { if (o && o.t >= o.T && (di < 0 || o.t - o.T > W.ov[di].t - W.ov[di].T)) di = i; });
+      if (di >= 0 && !full && !hasDirty) return { op: 'take', T: 0.4, lbl: DS[W.ov[di].r].nm + ' 꺼내기', slot: di, code: fCode(W.ov[di].r) };
+      const free = W.ov.indexOf(null);
+      const list = dishesAt('oven').filter((d) => W.dish[d.id] > 0);
+      if (free < 0) return { no: di >= 0 ? (hasDirty ? '빈 그릇을 든 채' : '손이 가득') : '화덕이 가득', lbl: '화덕' };
+      if (!list.length) return { no: di >= 0 ? (hasDirty ? '빈 그릇을 든 채' : '손이 가득') : W.ov.some((o) => o) ? '굽는 중' : '구울 것 없음', lbl: '화덕' };
+      list.sort((a, b) => (need(W, fCode(b.id), c) - need(W, fCode(a.id), c)) || (W.dish[b.id] - W.dish[a.id]));
+      const d = list[0];
+      if (ai && need(W, fCode(d.id), c) <= 0) return { no: '주문 없음', lbl: d.nm + ' 굽기' };
+      if (W.plate <= 0) return { no: '깨끗한 접시 없음', lbl: d.nm + ' 굽기' };
+      return { op: 'cook', T: 0.6, lbl: d.nm + ' 굽기', r: d.id, slot: free, code: fCode(d.id) };
+    }
+    if (id === 'tub') {
+      if (hasDirty) return { op: 'dump', T: 0.3, lbl: '빈 그릇 넣기' };
+      if (W.tub.m + W.tub.p > 0) return { op: 'wash', T: 1.4, lbl: '설거지' };
+      return { no: '씻을 그릇 없음', lbl: '설거지통' };
+    }
+    if (id[0] === 't') {
+      const tb = L.tbs[+id.slice(1)]; if (!tb) return null;
+      let best = null;
+      for (const si of tb.seats) {
+        const g = W.g.find((q) => q.seat === si && q.st === 2); if (!g) continue;
+        for (const it of c.carry) if (it.c !== 99 && g.want.includes(it.c)) { if (!best || g.pat < best.g.pat) best = { g, it }; }
+      }
+      if (best) return { op: 'serve', T: 0.35, lbl: codeNm(best.it.c) + ' 내주기', gid: best.g.id, code: best.it.c };
+      const rg = W.g.find((q) => q.rowdy && q.seat >= 0 && tb.seats.includes(q.seat) && q.st >= 2 && q.st <= 3);
+      if (rg) { const dk = c.carry.find((it) => it.c < 11); return dk ? { op: 'treat', T: 0.8, lbl: '한 잔 대접', gid: rg.id, code: dk.c } : { op: 'calm', T: 1.1, lbl: '달래기', gid: rg.id }; }
+      if (tb.dm + tb.dp > 0) {
+        if (full && !hasDirty) return { no: '손이 가득', lbl: '빈 그릇 치우기' };
+        if (hasDirty) { const d = c.carry.find((it) => it.c === 99); if (d.m + d.p >= 9) return { no: '더 못 듦', lbl: '빈 그릇 치우기' }; }
+        return { op: 'clear', T: 0.7, lbl: '빈 그릇 치우기' };
+      }
+      return { no: '할 일 없음', lbl: '식탁' };
+    }
+    if (id[0] === 's') { if (!W.sp.some((p) => p.id === +id.slice(1))) return null; return { op: 'mop', T: 1.1, lbl: '쏟은 술 닦기' }; }
+    return null;
+  }
+  const face = (W, c, id) => { const tp = targetPos(W, id); if (tp && dist(tp.x, tp.z, c.x, c.z) > 0.05) c.yaw = Math.atan2(tp.x - c.x, tp.z - c.z); };
+  /* 따르기 시작: 잔 하나와 술 한 잔을 먼저 떼어 둠. hold 1 = 손으로(뗄 때까지), 0 = 알아서. af = AI가 노리는 채움 */
+  function startPour(W, c, id, o, hold, af, rem) {
+    const ck = W.ck[+id.slice(1)]; ck.sv--; W.mug--;
+    c.busy = { op: 'pour', id, t: 0, T: hold ? POUR.over * POUR.T : POUR.auto, hold: hold ? 1 : 0, f: 0, code: o.code, q: ck.q, af: af == null ? null : af, rem: rem ? 1 : 0 };
+    c.path = null; c.tgt = null; face(W, c, id); fx(W, 'pour', c.x, c.z, o.code);
+  }
+  /* 따르기 끝: f = 채움(null이면 보통) */
+  function endPour(W, c, f) {
+    const b = c.busy; let q = b.q, k = '';
+    if (f != null) {
+      if (f >= POUR.over) { k = 'over'; const ck = W.ck[+b.id.slice(1)]; if (ck && ck.sv > 0) ck.sv--; spillAt(W, c.x, c.z, 0.1); }
+      else if (f > 1) k = '';
+      else if (f >= POUR.full) { k = 'full'; q = Math.min(5, q + 1); W.full++; joy(W, JOY.craft); }
+      else if (f < POUR.lo) { k = 'short'; q = Math.max(1, q - 1); }
+    }
+    c.carry.push({ c: b.code, q }); c.busy = null; if (k) fx(W, k, c.x, c.z, b.code);
+  }
+  function pourTick(W, c, dt, inp) {
+    const b = c.busy; b.t += dt;
+    if (b.done) { if (b.t >= b.T) c.busy = null; return; }
+    if (!b.hold) { b.f = Math.min(1, b.t / b.T) * (b.af != null ? Math.min(1, b.af) : 0.8); if (b.t >= b.T) endPour(W, c, b.af); return; }
+    b.f = Math.min(1.15, b.t / POUR.T);
+    if (b.rem) { if (b.t > 3) endPour(W, c, null); return; }   // 다른 기기: 뗀 순간의 값을 기다림
+    if (!(inp && inp.hold)) { if (b.t < POUR.tap) { b.hold = 0; b.T = POUR.auto; } else endPour(W, c, b.f); }
+    else if (b.f >= POUR.over) { endPour(W, c, POUR.over); c.up = 1; }
+  }
+  function serveTo(W, c, g, code) {
+    const k = c.carry.findIndex((it) => it.c === code); if (k < 0) return;
+    const it = c.carry.splice(k, 1)[0], D = GUEST[g.ty], fr = clamp(g.pat / g.pat0, 0, 1);
+    it.pm = MENU_P[W.menu[it.c]] || 1;
+    g.want.splice(g.want.indexOf(it.c), 1); g.got.push(it); g.frac.push(fr); g.q.push(it.q || 2);
+    if (fr > 0.6) joy(W, JOY.quick);
+    if (it.c < 11) {
+      g.drinks++;
+      if (g.drinks >= 2 && !g.calm && !g.rowdy && W.rnd() < D.row * W.rowM * (g.reg ? 0.4 : 1) * (W.party ? 1.2 : 1)) { g.rowdy = 1; g.rt = 16; fx(W, 'rowdy', g.x, g.z); alert(W); }
+      if (W.rnd() < (g.rowdy ? 0.35 : 0.09)) g.spills.push(1 + W.rnd() * 5);
+    } else g.dishes++;
+    if (g.reg && it.q >= 3) {   // 단골: 좋아하는 것을 품질 3 이상으로 → 친분
+      const q = REG[g.reg - 1], n = regNote(W, g.reg); if ((it.c === dCode(q.dr) || it.c === fCode(q.fd)) && !n.up && W.st.reg[q.id].f < 4) { n.up = 1; fx(W, 'bond', g.x, g.z, g.reg); }
+    }
+    g.pat = Math.min(g.pat0, g.pat + g.pat0 * 0.4);
+    if (c.s >= 0 && c.s < W.srv.length) W.srv[c.s]++;
+    fx(W, 'serve', g.x, g.z, it.c);
+    if (!g.want.length) { g.st = 3; g.t = 7 + 3 * (g.drinks + g.dishes > 1 ? 1.5 : 1) + W.rnd() * 3; }
+    toastServed(W, g, it.c);
+  }
+  function startOp(W, c, id, o) {
+    const L = W.Lay;
+    switch (o.op) {
+      case 'plate': W.dish[o.r]--; W.plate--; c.carry.push({ c: fCode(o.r), q: DS[o.r].sp ? 3 : 2 }); fx(W, 'plate', c.x, c.z, o.code); break;
+      case 'cook': W.dish[o.r]--; W.plate--; W.ov[o.slot] = { r: o.r, t: 0, T: DS[o.r].ck }; fx(W, 'cook', c.x, c.z, o.code); break;
+      case 'take': {
+        const s = W.ov[o.slot], k = ovenStage(s), q = (DS[s.r].sp ? 3 : 2) + (k === 1 ? 1 : k === 3 ? -1 : 0); W.ov[o.slot] = null; c.carry.push({ c: fCode(s.r), q });
+        if (k === 1) { W.perf++; joy(W, JOY.craft); } fx(W, k === 1 ? 'perf' : k === 3 ? 'char' : 'take', c.x, c.z, o.code); break;
+      }
+      case 'dump': for (let i = c.carry.length - 1; i >= 0; i--) if (c.carry[i].c === 99) { W.tub.m += c.carry[i].m; W.tub.p += c.carry[i].p; c.carry.splice(i, 1); } fx(W, 'dump', c.x, c.z); break;
+      case 'wash': { let k = 4; const lowM = W.mug < W.plate * 1.2; while (k > 0 && W.tub.m + W.tub.p > 0) { if ((lowM && W.tub.m > 0) || W.tub.p <= 0) { W.tub.m--; W.mug++; } else { W.tub.p--; W.plate++; } k--; } fx(W, 'wash', c.x, c.z); break; }
+      case 'serve': { const g = W.g.find((q) => q.id === o.gid); if (g) serveTo(W, c, g, o.code); break; }
+      case 'calm': {
+        const g = W.g.find((q) => q.id === o.gid); if (!g || !g.rowdy) break;
+        if (W.rnd() < (c.kind === 'bouncer' ? 0.85 : 0.68)) { g.rowdy = 0; g.calm = 1; fx(W, 'calm', g.x, g.z); }
+        else { fx(W, 'escort', g.x, g.z); leave(W, g, 'escort'); }
+        break;
+      }
+      case 'treat': {   // 들고 있는 술 한 잔을 대접(값은 받지 않음)
+        const g = W.g.find((q) => q.id === o.gid), k = c.carry.findIndex((it) => it.c === o.code); if (!g || !g.rowdy || k < 0) break;
+        c.carry.splice(k, 1); g.drinks++;
+        if (W.rnd() < 0.95) { g.rowdy = 0; g.calm = 1; fx(W, 'treat', g.x, g.z, o.code); } else { fx(W, 'escort', g.x, g.z); leave(W, g, 'escort'); }
+        break;
+      }
+      case 'clear': {
+        const tb = L.tbs[+id.slice(1)];
+        let d = c.carry.find((it) => it.c === 99);
+        if (!d) { d = { c: 99, m: 0, p: 0 }; c.carry.push(d); }
+        const tk = Math.min(9 - d.m - d.p, tb.dm + tb.dp);
+        let k = tk; while (k > 0 && tb.dm > 0) { tb.dm--; d.m++; k--; } while (k > 0 && tb.dp > 0) { tb.dp--; d.p++; k--; }
+        fx(W, 'clear', tb.x, tb.z); break;
+      }
+      case 'mop': { const i = W.sp.findIndex((p) => p.id === +id.slice(1)); if (i >= 0) { fx(W, 'mop', W.sp[i].x, W.sp[i].z); W.sp.splice(i, 1); } break; }
+      case 'stoke': W.wood--; W.woodUsed++; W.fire = Math.min(100, W.fire + FIRE.log); fx(W, 'stoke', L.S.hearth.x, L.S.hearth.z); break;
+      case 'aid': {
+        const q = W.inj, k = c.carry.findIndex((it) => it.c === o.code); if (!q || k < 0) break;
+        const it = c.carry.splice(k, 1)[0]; if (it.c < 11) W.tub.m++; else W.tub.p++;
+        face(W, c, id); W.inj = null; W.save++; fx(W, 'save', q.x, q.z, q.reg); fame(W, 6, q.x, q.z);
+        if (q.reg) { const n = regNote(W, q.reg); n.up = Math.min(2, 4 - W.st.reg[REG[q.reg - 1].id].f); if (n.up) fx(W, 'bond', q.x, q.z, q.reg); }
+        const g = newGuest(W, q.ty, 0, q.x, q.z, q.reg); g.st = 5; g.how = 'save'; g.path = exitPath(W, g, STAIRS); W.g.push(g);
+        break;
+      }
+      case 'grab': {
+        const g = W.g.find((q) => q.id === o.gid && q.st === 7); if (!g) break;
+        W.grab++; W.inc += g.owe; W.served++; fx(W, 'grab', g.x, g.z, g.owe); fame(W, 1, g.x, g.z); face(W, c, id);
+        g.st = 4; g.how = 'escort'; g.path = exitPath(W, g, DOOR); break;
+      }
+    }
+    c.busy = { op: o.op, id, t: 0, T: o.T };
+    c.path = null; c.tgt = null; face(W, c, id);
+  }
+  /* 가까운 쓸 것 고르기(E 버튼 · 손님 기기 요청) */
+  function allTargets(W) {
+    const ids = Object.keys(W.Lay.S);
+    W.Lay.tbs.forEach((t) => ids.push('t' + t.i));
+    for (const p of W.sp) ids.push('s' + p.id);
+    if (W.inj) ids.push('inj');
+    for (const g of W.g) if (g.st === 7) ids.push('g' + g.id);
+    return ids;
+  }
+  function nearest(W, c, maxD) {
+    let best = null, bd = maxD || 1.15;
+    const fx_ = Math.sin(c.yaw), fz = Math.cos(c.yaw);
+    for (const id of allTargets(W)) {
+      const t = targetPos(W, id); if (!t) continue;
+      let d = edgeDist(t, c.x, c.z);
+      if (d > (maxD || 1.15) + 0.6) continue;
+      const dx = t.x - c.x, dz = t.z - c.z, l = Math.hypot(dx, dz) || 1;
+      d -= 0.15 * ((dx * fx_ + dz * fz) / l);
+      const o = opFor(W, c, id, false);
+      if (!o) continue;
+      if (o.no) d += o.no === '발효 중' ? 0.75 : 0.35;
+      if (id[0] === 's') d -= 0.1;
+      if (id[0] === 'g') d -= 0.6; else if (id === 'inj' && !o.no) d -= 0.4;
+      if (d < bd) { bd = d; best = { id, o }; }
+    }
+    return best;
+  }
+  const aiFill = (W, lv, care) => { const u = W.rnd(), p = [0, 0.05, 0.25, 0.55][lv] * (0.85 + care * 0.3), s = [0, 0.12, 0.05, 0.01][lv]; return u < p ? 0.93 : u > 1 - s ? 0.5 : 0.78; };
+  /* 쓰기. ai: 0/false 사람 · {lv, hab} 또는 true AI. ex(다른 기기의 따르기): {start:1} 시작만 · {fill: 0~1.2} 뗀 순간의 채움(호스트는 자르기만) */
+  function tryUse(W, c, id, ai, ex) {
+    if (ex && ex.fill != null) {
+      const f = clamp(+ex.fill || 0, 0, 1.2), v = f < POUR.tap / POUR.T ? null : f;
+      if (c.busy) { if (c.busy.op !== 'pour' || !c.busy.rem || c.busy.id !== id) return false; }
+      else { const t = targetPos(W, id); if (!t || edgeDist(t, c.x, c.z) > 2.2) return false; const o = opFor(W, c, id, false); if (!o || o.no || o.op !== 'pour') return false; startPour(W, c, id, o, 1, null, 1); }
+      const code = c.busy.code; endPour(W, c, v); c.busy = { op: 'pour', id, t: 0, T: v == null ? 0.9 : 0.12, hold: 0, f, code, done: 1 };
+      return true;
+    }
+    if (c.busy) return false;
+    const t = targetPos(W, id); if (!t) return false;
+    if (edgeDist(t, c.x, c.z) > (ai ? 1.3 : 2.2)) return false;
+    const o = opFor(W, c, id, !!ai);
+    if (!o || o.no) return false;
+    if (o.op === 'pour') startPour(W, c, id, o, ex && ex.start ? 1 : 0, ai && ai.lv ? aiFill(W, ai.lv, ai.hab.care == null ? 0.5 : ai.hab.care) : null, ex && ex.start ? 1 : 0);
+    else startOp(W, c, id, o);
+    return true;
+  }
+  /* 호스트: 다른 기기가 보낸 쓰기 */
+  function remoteUse(W, c, op, id, ex) {
+    if (op === 'drop') return dropTop(W, c);
+    if (typeof id !== 'string') return false;
+    if (op === 'pour0') return id[0] === 'k' ? tryUse(W, c, id, false, { start: 1 }) : false;
+    if (op === 'pour') return id[0] === 'k' ? tryUse(W, c, id, false, { fill: ex }) : false;
+    return op === 'use' ? tryUse(W, c, id, false) : false;
+  }
+  function dropTop(W, c) {
+    if (c.busy) return false;
+    for (let i = c.carry.length - 1; i >= 0; i--) {
+      const it = c.carry[i]; if (it.c === 99) continue;
+      c.carry.splice(i, 1);
+      if (it.c < 11) W.tub.m++; else W.tub.p++;
+      fx(W, 'drop', c.x, c.z);
+      c.busy = { op: 'drop', id: '', t: 0, T: 0.25 };
+      return true;
+    }
+    return false;
+  }
+
+  /* ======================= 움직임 ======================= */
+  function stepFree(W, c, mx, mz, dt) {
+    const l = Math.hypot(mx, mz); if (l < 0.08) return;
+    const k = Math.min(1, l), sp = SPD_P * slowAt(W, c.x, c.z) * k;
+    const vx = mx / l * sp * dt, vz = mz / l * sp * dt, blk = W.Lay.blk;
+    const okR = (x, z, r) => walk(blk, x + r, z + r) && walk(blk, x - r, z + r) && walk(blk, x + r, z - r) && walk(blk, x - r, z - r);
+    // 조작감: 시작 자리 · 길 따라 걷다 멈춘 자리가 벽 칸에 살짝 걸쳐 있으면 큰 반경으로는 옆으로도 못 움직임 → 작은 반경으로 빠져나오게
+    const R_ = okR(c.x, c.z, 0.199) ? 0.199 : okR(c.x, c.z, 0.06) ? 0.06 : 0;
+    const ok = (x, z) => okR(x, z, R_);
+    if (ok(c.x + vx, c.z)) c.x += vx;
+    if (ok(c.x, c.z + vz)) c.z += vz;
+    c.x = clamp(c.x, 0.25, WX - 0.25); c.z = clamp(c.z, 0.25, WZ - 0.25);
+    const tgt = Math.atan2(mx, mz); let dy = tgt - c.yaw; dy = Math.atan2(Math.sin(dy), Math.cos(dy)); c.yaw += clamp(dy, -14 * dt, 14 * dt);
+    c.mv = 1;
+  }
+  function goTo(W, c, id, x, z) {
+    if (id) { const sp = spotsOf(W, id); if (!sp) return false; const p = nearestSpot(sp, c.x, c.z); x = p[0]; z = p[1]; }
+    const path = findPath(W.Lay, c.x, c.z, x, z);
+    if (!path) return false;
+    c.path = path; c.tgt = id || null;
+    return true;
+  }
+  /* 길 따라가다 닿으면 쓰기. ai = {lv, hab} 또는 null(사람 — 술통은 알아서 따르기) */
+  function followTick(W, c, dt, ai) {
+    if (!c.path) return;
+    const arrived = moveAlong(W, c, SPD_P * slowAt(W, c.x, c.z) * (ai && ai.lv === 1 ? 0.95 : 1), dt);
+    if (arrived) {
+      const id = c.tgt; c.path = null; c.tgt = null;
+      if (id && W.host) { if (!tryUse(W, c, id, ai || false) && ai) c.task = null; }
+      else if (id) c.rq = id;   // 손님 기기: 호스트에 쓰기 요청
+    }
+  }
+  /* 손님 기기: 자기 캐릭터를 먼저 움직이고 채움을 잼 → 호스트에 보낼 [[op, id, ex]] */
+  function clientStep(W, c, dt, inp) {
+    const out = []; inp = inp || {}; c.mv = 0;
+    if (!inp.hold) c.up = 0;
+    const lp = c.lp;   // 이 기기에서 재는 따르기 {id, t, sent}
+    if (lp) {
+      lp.t += dt; const f = Math.min(1.15, lp.t / POUR.T);
+      if (lp.end) { if (lp.t >= lp.end) { c.lp = null; c.busy = null; } return out; }
+      c.busy = { op: 'pour', id: lp.id, t: lp.t, T: POUR.over * POUR.T, hold: 1, f, code: lp.code };
+      const tap = lp.t < POUR.tap;
+      if (inp.hold && tap) return out;
+      if (inp.hold && !lp.sent) { lp.sent = 1; out.push(['pour0', lp.id, 0]); }
+      if (!inp.hold || f >= POUR.over) { out.push(['pour', lp.id, Math.round((tap ? 0 : f) * 1000) / 1000]); if (inp.hold) c.up = 1; lp.end = lp.t + (tap ? 0.9 : 0.12); if (tap) c.busy.hold = 0; }
+      return out;
+    }
+    if (inp.drop) out.push(['drop', '', 0]);
+    if (c.busy) return out;
+    if (inp.go) goTo(W, c, inp.go.id, inp.go.x, inp.go.z);
+    if (Math.hypot(inp.mx || 0, inp.mz || 0) > 0.1) { c.path = null; c.tgt = null; const n = Math.max(1, Math.round(dt / DT)); for (let i = 0; i < n; i++) stepFree(W, c, inp.mx, inp.mz, dt / n); }
+    else followTick(W, c, dt, null);
+    if (c.rq) { out.push(c.rq[0] === 'k' ? ['pour', c.rq, 0] : ['use', c.rq, 0]); c.rq = 0; }
+    if (inp.use && !c.up) {
+      const nb = nearest(W, c);
+      if (nb && !nb.o.no) {
+        if (nb.o.op === 'pour') { if (inp.hold) { c.path = null; c.lp = { id: nb.id, t: 0, sent: 0, code: nb.o.code }; face(W, c, nb.id); } else out.push(['pour', nb.id, 0]); }
+        else out.push(['use', nb.id, 0]);
+      }
+    }
+    return out;
+  }
+
+  /* ======================= AI 직원 =======================
+     할 일마다 점수(급함 · 거리 · 버릇 · 난로 · 화덕이 알맞은 때 · 벌어진 일) + 난이도만큼 흔들림. 고정 순서 없음. */
+  const CODES_D = DRINK.map((d, i) => 1 + i), CODES_F = DISH.map((d, i) => 11 + i);
+  const others = (W, c, id) => W.ch.some((o) => o !== c && ((o.task && o.task.id === id) || (o.busy && o.busy.id === id)));
+  /* 달아나는 손님을 어디서 만날 수 있는지: 가는 길 위의 점 가운데 내가 먼저 닿는 첫 점 */
+  function intercept(W, c, g) {
+    let x = g.x, z = g.z, d = Math.max(0, g.t) * SPD_R;
+    for (const p of g.path || []) {
+      const l = dist(x, z, p[0], p[1]), n = Math.max(1, Math.ceil(l / 0.5));
+      for (let i = 0; i <= n; i++) { const px = x + (p[0] - x) * i / n, pz = z + (p[1] - z) * i / n, tg = (d + l * i / n) / SPD_R; if (Math.max(0, dist(c.x, c.z, px, pz) - 0.8) / SPD_P <= tg) return { x: px, z: pz, t: tg }; }
+      d += l; x = p[0]; z = p[1];
+    }
+    return null;
+  }
+  function chooseTask(W, c, lv, hab, allow) {
+    const cand = [], L = W.Lay;
+    const dd = (t) => edgeDist(t, c.x, c.z);
+    const can = (k) => !allow || allow.includes(k);
+    const free = c.carry.length < W.cap && !c.carry.some((it) => it.c === 99);
+    // 든 것 내주기
+    if (can('serve')) for (const it of c.carry) {
+      if (it.c === 99) continue;
+      for (const g of W.g) {
+        if (g.st !== 2 || !g.want.includes(it.c) || g.seat < 0) continue;
+        const tb = L.tbs[L.seats[g.seat].tb], ts = W.toast && W.toast.code === it.c && W.toast.ids.includes(g.id) ? 35 : 0;
+        cand.push({ id: 't' + tb.i, sc: 100 + 50 * (1 - g.pat / g.pat0) - dd(tb) * 2 + ts });
+      }
+      if (W.inj && AID.includes(it.c)) cand.push({ id: 'inj', sc: 112 + 30 * (1 - W.inj.left / W.inj.T) + hab.brave * 8 - dist(W.inj.x, W.inj.z, c.x, c.z) });
+    }
+    if (c.carry.some((it) => it.c === 99) && can('dump')) cand.push({ id: 'tub', sc: 88 - dd(L.S.tub) });
+    // 달아나는 손님
+    if (can('grab')) for (const g of W.g) if (g.st === 7 && !(g.t > 0) && !others(W, c, 'g' + g.id)) { const p = intercept(W, c, g); cand.push({ id: 'g' + g.id, sc: (p ? 96 - p.t * 3 : 30) + g.owe * 0.5 + (hab.brave - 0.5) * 24 - c.carry.length * 8, run: g.id }); }
+    // 난로
+    if (can('stoke') && W.wood > 0 && W.fire < 72 && !others(W, c, 'hearth')) cand.push({ id: 'hearth', sc: (62 - W.fire) * 1.1 + 14 + (hab.fire == null ? 0.5 : hab.fire) * 16 + (W.fire < 38 ? 26 : 0) - (W.t > W.dur - 25 ? 40 : 0) - dd(L.S.hearth) * 1.5 });
+    if (free) {
+      const comboB = lv === 3 && c.carry.length > 0 ? 40 : 0;
+      if (can('pour')) for (const code of CODES_D) {
+        if (need(W, code, c) <= 0 || W.mug <= 0) continue;
+        const r = DRINK[code - 1].id, u = urg(W, code);
+        W.ck.forEach((ck, i) => { if (ck && ck.rd && ck.r === r && ck.sv > 0) { const S = L.S['k' + i]; if (S) cand.push({ id: 'k' + i, sc: 62 + 30 * u - dd(S) * 2 + hab.bar * 14 + ck.q * 1.5 + (comboB && dd(S) < 3.5 ? comboB : 0), code }); } });
+      }
+      if (can('plate')) for (const code of CODES_F) {
+        const D = DISH[code - 11]; if (D.st === 'oven' || !W.dish[D.id] || W.plate <= 0 || need(W, code, c) <= 0) continue;
+        const S = L.S[D.st]; cand.push({ id: D.st, sc: 60 + 30 * urg(W, code) - dd(S) * 2 + hab.kit * 12 + (comboB && dd(S) < 3.5 ? comboB : 0), code });
+      }
+      if (can('take')) {   // 화덕: 닿을 때쯤 익어 있을 것 — 알맞은 때를 놓치지 않게
+        const eta = dd(L.S.oven) / SPD_P + (lv === 3 ? 0 : 0.3);
+        for (const o of W.ov) {
+          if (!o) continue; const late = o.t + eta - o.T; if (late < 0 || (lv < 3 && o.t < o.T)) continue;
+          const code = fCode(o.r), want = pending(W, code) > carried(W, code);
+          cand.push({ id: 'oven', sc: 72 - dd(L.S.oven) * 2 + hab.kit * 8 + (want ? 18 : -25) + (late <= OVEN.perf ? 6 + 12 * hab.care * (lv - 1) / 2 : late > OVEN.ok - 3 ? 12 : 0), code });
+        }
+      }
+      if (can('clear')) for (const tb of L.tbs) if (tb.dm + tb.dp > 0) cand.push({ id: 't' + tb.i, sc: 28 + hab.cln * 18 + (W.mug < 3 || W.plate < 2 ? 30 : 0) + (tb.dm + tb.dp) * 2 - dd(tb), clear: 1 });
+      if (can('wash') && W.tub.m + W.tub.p > 0) cand.push({ id: 'tub', sc: (W.mug < 4 || W.plate < 3 ? 50 : W.tub.m + W.tub.p >= 6 ? 24 : 6) + hab.cln * 10 - dd(L.S.tub) });
+      if (can('mop')) for (const p of W.sp) cand.push({ id: 's' + p.id, sc: 20 + hab.cln * 14 - dist(p.x, p.z, c.x, c.z) });
+    }
+    // 소란: 빈손이면 말로, 술을 들었으면 대접(그 잔을 기다리는 손님이 없을수록 좋음)
+    if (can('calm')) for (const g of W.g) if (g.rowdy && g.seat >= 0 && g.st >= 2 && g.st <= 3) { const tb = L.tbs[L.seats[g.seat].tb], id = 't' + tb.i; if (others(W, c, id) && g.rt > 5) continue; const dk = c.carry.some((it) => it.c < 11); if (!free && !dk) continue; cand.push({ id, sc: 72 + (16 - g.rt) * 2 - dd(tb) * 2 + hab.brave * 12 + (dk ? 8 : 0), calm: 1 }); }
+    if (can('cook') && W.ov.indexOf(null) >= 0 && W.plate > 0) for (const code of CODES_F) {
+      const D = DISH[code - 11]; if (D.st !== 'oven' || !W.dish[D.id] || need(W, code, c) <= 0) continue;
+      cand.push({ id: 'oven', sc: 56 + 25 * urg(W, code) - dd(L.S.oven) + hab.kit * 16, code });
+    }
+    // 아무도 안 찾는 것을 들고 있으면 점점 버리고 싶어짐
+    if (can('serve') && c.carry.length >= W.cap && c.carry.every((it) => it.c !== 99 && !pending(W, it.c))) cand.push({ id: '', sc: 26 + hab.cln * 8, drop: 1 });
+    if (!cand.length) return null;
+    const nz = lv === 1 ? 14 : lv === 2 ? 7 : 3;
+    for (const k of cand) k.sc += (W.rnd() - 0.5) * nz;
+    cand.sort((a, b) => b.sc - a.sc);
+    if (lv === 1 && W.rnd() < 0.08) return cand[Math.floor(W.rnd() * cand.length)];
+    return cand[0].sc > -10 ? cand[0] : null;
+  }
+  const REACT = [0, 1.6, 0.8, 0.35];
+  function aiTick(W, c, lv, hab, dt, allow) {
+    if (c.busy) return;
+    const A = { lv, hab };
+    if (c.al !== W.alN && W.t > W.alT + REACT[lv]) { c.al = W.alN; if (!(c.task && c.task.run)) { c.path = null; c.tgt = null; c.task = null; c.think = 0; } }
+    if (c.task && c.task.run) {   // 뒤쫓기: 길을 자주 다시 잡음
+      const id = 'g' + c.task.run, t = targetPos(W, id);
+      if (!t) { c.task = null; c.path = null; }
+      else if (edgeDist(t, c.x, c.z) < 0.95 && tryUse(W, c, id, A)) { c.task = null; return; }
+      else { c.think -= dt; if (c.think <= 0) { c.think = lv === 1 ? 0.6 : 0.25; const g = W.g.find((q) => q.id === c.task.run), p = intercept(W, c, g) || DOOR; goTo(W, c, null, p.x, p.z); } moveAlong(W, c, SPD_P * slowAt(W, c.x, c.z) * (lv === 1 ? 0.95 : 1), dt); return; }
+    }
+    if (c.path) { followTick(W, c, dt, A); return; }
+    c.think -= dt; if (c.think > 0) return;
+    c.think = [0, 0.55, 0.38, 0.27][lv] * (0.7 + W.rnd() * 0.6);
+    const task = chooseTask(W, c, lv, hab, allow);
+    c.task = task;
+    if (!task) {
+      if (dist(c.x, c.z, c.ix, c.iz) > 0.6 && W.rnd() < 0.5) goTo(W, c, null, c.ix, c.iz);
+      return;
+    }
+    if (task.drop) { dropTop(W, c); c.task = null; return; }
+    if (task.run) { c.think = 0; return; }
+    const t = targetPos(W, task.id);
+    if (t && edgeDist(t, c.x, c.z) < 1.0) { if (!tryUse(W, c, task.id, A)) c.task = null; return; }
+    if (!goTo(W, c, task.id)) c.task = null;
+  }
+  const NPC_ALLOW = { hand: ['clear', 'dump', 'mop'], cookhand: ['cook'], bouncer: ['calm', 'grab'] };
+  function npcTick(W, c, dt) {
+    if (c.busy) return;
+    if (c.kind === 'scullion') {
+      c.think -= dt; if (c.think > 0) return; c.think = 0.3;
+      if (W.tub.m + W.tub.p > 0) {
+        let k = 2; while (k > 0 && W.tub.m + W.tub.p > 0) { if (W.tub.m > 0 && (W.mug <= W.plate || W.tub.p <= 0)) { W.tub.m--; W.mug++; } else { W.tub.p--; W.plate++; } k--; }
+        c.busy = { op: 'wash', id: 'tub', t: 0, T: 1.6 }; face(W, c, 'tub');
+      }
+      return;
+    }
+    aiTick(W, c, 2, { bar: 0, kit: 0.5, cln: 1, brave: 1, fire: 0, care: 0.5 }, dt, NPC_ALLOW[c.kind]);
+  }
+
+  /* ======================= 한 걸음 ======================= */
+  /* inputOf(seat, c) → null(AI가 맡음) · 'remote'(다른 기기) · {mx, mz, use, hold, drop, go:{id?, x, z}} */
+  function step(W, dt, inputOf, aiOf) {
+    W.t += dt;
+    // 손님 들이기 · 벌어지는 일
+    while (W.ai < W.arr.length && W.arr[W.ai].t <= W.t) { spawnGroup(W, W.arr[W.ai]); W.ai++; }
+    evTick(W, dt);
+    if (!W.last && W.t > W.dur * LAST_CALL) { W.last = 1; fx(W, 'last', 9, 6); }
+    // 화덕
+    for (let i = 0; i < W.ov.length; i++) {
+      const o = W.ov[i]; if (!o) continue;
+      const was = o.t >= o.T; o.t += dt;
+      if (!was && o.t >= o.T) fx(W, 'done', 3.8, 0.6, i);
+      if (o.t > o.T + OVEN.char) { W.ov[i] = null; W.burnt++; W.tub.p++; fx(W, 'burn', 3.8, 0.6, i); }
+    }
+    // 직원
+    for (const c of W.ch) {
+      c.mv = 0;
+      const inp = inputOf ? inputOf(c.s, c) : null, hum = inp && inp !== 'remote';
+      if (hum && !inp.hold) c.up = 0;
+      if (c.busy) { if (c.busy.op === 'pour') pourTick(W, c, dt, hum ? inp : null); else { c.busy.t += dt; if (c.busy.t >= c.busy.T) c.busy = null; } continue; }
+      if (inp === 'remote') continue;   // 다른 기기가 움직임(호스트는 위치만 받음)
+      if (hum) {
+        if (inp.go) { goTo(W, c, inp.go.id, inp.go.x, inp.go.z); }
+        if (Math.hypot(inp.mx || 0, inp.mz || 0) > 0.1) { c.path = null; c.tgt = null; stepFree(W, c, inp.mx, inp.mz, dt); }
+        else followTick(W, c, dt, null);
+        if (inp.use && !c.busy && !c.up) { const nb = nearest(W, c); if (nb && !nb.o.no) { if (nb.o.op === 'pour') startPour(W, c, nb.id, nb.o, inp.hold ? 1 : 0); else startOp(W, c, nb.id, nb.o); } }
+        if (inp.drop && !c.busy) dropTop(W, c);
+      } else if (inp === null && aiOf) {
+        const a = aiOf(c.s); if (a) aiTick(W, c, a.lv, a.hab, dt);
+      }
+    }
+    for (const c of W.np) { c.mv = 0; if (c.busy) { c.busy.t += dt; if (c.busy.t >= c.busy.T) c.busy = null; continue; } npcTick(W, c, dt); }
+    // 손님
+    for (const g of W.g) if (g.st !== 6) guestTick(W, g, dt);
+    if (W.g.length > 60) W.g = W.g.filter((g) => g.st !== 6);
+    // 마감
+    if (W.t >= W.dur && !W.closed) {
+      W.closed = 1; W.toast = null; W.runArm = 0; fx(W, 'close', DOOR.x, DOOR.z);
+      for (const g of W.g) if (g.st >= 0 && g.st <= 3) { if (g.got.length) leave(W, g, 'close'); else { if (g.st >= 1) W.lost++; freeSeat(W, g); g.st = 4; g.how = 'close'; g.want = []; g.path = exitPath(W, g, DOOR); } }
+    }
+    if (W.closed && !W.done && (W.g.every((g) => g.st === 6) || W.t > W.dur + 6)) W.done = true;
+  }
+  function out(W) {
+    let dirty = 0; for (const tb of W.Lay.tbs) if (tb.dm + tb.dp > 0) dirty++;
+    const dish = {}; for (const d of DISH) dish[d.id] = W.dish[d.id];
+    let top = null, tn = 0; for (const k in W.top) if (W.top[k] > tn) { tn = W.top[k]; top = k; }
+    return { inc: W.inc, tip: W.tip, xp: Math.round(W.xp), served: W.served, lost: W.lost, angry: W.angry, roomReq: W.roomReq, sleep: W.sleep.slice(), brk: W.brk, brawl: W.brawl, spill: W.sp.length, dirty,
+      ck: W.ck.map((c) => (c ? c.sv : null)), dish, srv: W.srv.slice(), sat: W.moodN ? Math.round(W.moodSum / W.moodN * 100) / 100 : 0, burnt: W.burnt, top,
+      wood: W.wood, woodUsed: W.woodUsed, full: W.full, perf: W.perf, toast: W.toasts, save: W.save, grab: W.grab, runLost: W.runLost, joy: Math.round(W.joyMax), party: Math.round(W.partyT), reg: W.regs };
+  }
+
+  /* ======================= 지금 하는 짓(화면용) ======================= */
+  const hash = (a, b) => { let h = Math.imul(a + 77, 0x9E3779B1) ^ Math.imul(b + 13, 0x85EBCA6B); h ^= h >>> 15; h = Math.imul(h, 0xC2B2AE35); return ((h ^ (h >>> 13)) >>> 0) % 100; };
+  function actOf(W, g) {
+    if (g.st === 0) return g.seat < 0 ? 'queue' : 'walk';
+    if (g.st === 1) return 'menu';
+    if (g.st === 4) return g.how === 'angry' || g.how === 'brawl' ? 'angry' : 'walk';
+    if (g.st === 5) return 'up';
+    if (g.st === 7) return g.t > 0 ? 'sneak' : 'run';
+    if (g.st === 6) return 'walk';
+    if (g.rowdy) return 'rowdy';
+    if (g.cheerF || g.cheer > W.t) return 'cheers';
+    const sl = Math.floor((W.t + g.id * 1.7) / 2.6), h = hash(g.id, sl);
+    if (g.st === 2) {
+      if (W.toast && W.toast.ids.includes(g.id)) return 'raise';
+      if (g.pat / g.pat0 < 0.3) return 'urge';
+      return W.party && h < 18 ? 'clap' : 'wait';
+    }
+    if (W.party) { if (h < 24) return 'sing'; if (h < 42) return 'clap'; }
+    else if (g.drinks >= 2 && W.fire >= 50 && hash(g.id, 5) < 25 && sl % 3) return 'doze';
+    const h2 = hash(g.id + 31, sl);
+    if (g.drinks && g.dishes) return h2 < 42 ? 'drink' : h2 < 80 ? 'eat' : 'talk';
+    if (g.drinks) return h2 < 62 ? 'drink' : 'talk';
+    return h2 < 72 ? 'eat' : 'talk';
+  }
+  const chAct = (c) => (c.busy ? c.busy.op : (c.carry.length ? 'carry' : '') + (c.mv ? 'walk' : c.carry.length ? '' : 'idle'));
+
+  /* ======================= 네트워크 묶기 ======================= */
+  const r1 = (v) => Math.round(v * 10);
+  function packChar(c) { const b = c.busy; return [r1(c.x), r1(c.z), Math.round(c.yaw * 50), b ? OPI[b.op] || 0 : 0, b ? Math.round((b.op === 'pour' ? b.f : Math.min(1, b.t / b.T)) * 100) : 0, c.carry.map(itemCode), c.mv ? 1 : 0].concat(b && b.op === 'pour' ? [b.code, b.hold] : []); }
+  function pack(W) {
+    const q = W.toast, j = W.inj;
+    return {
+      t: Math.round(W.t * 100) / 100,
+      c: W.ch.map(packChar), n: W.np.map((c) => [NPC.indexOf(c.kind)].concat(packChar(c))),
+      g: W.g.filter((g) => g.st !== 6).map((g) => [g.id, g.ty, r1(g.x), r1(g.z), Math.round(g.yaw * 50), g.st, g.seat, g.want.slice(), Math.round(clamp(g.pat / g.pat0, 0, 1) * 100), g.rowdy ? Math.max(1, Math.round(g.rt)) : 0, g.drinks, g.dishes, (g.mv ? 1 : 0) + (g.cheer > W.t ? 2 : 0) + (g.st === 7 && g.t > 0 ? 4 : 0), g.got.length ? itemCode(g.got[g.got.length - 1]) : 0, g.reg, HOWS.indexOf(g.how)]),
+      tb: W.Lay.tbs.map((t) => [t.dm, t.dp]), bk: W.Lay.seats.map((s, i) => (s.brk ? i : -1)).filter((i) => i >= 0),
+      sp: W.sp.map((p) => [p.id, r1(p.x), r1(p.z)]),
+      ov: W.ov.map((o) => (o ? [DS[o.r].i, Math.round(o.t * 10), o.T] : 0)),
+      ck: W.ck.map((c) => (c ? c.sv : -1)), ds: DISH.map((d) => W.dish[d.id] || 0),
+      m: [W.mug, W.plate, W.tub.m, W.tub.p], $: [W.inc, W.tip, Math.round(W.xp), W.served, W.lost],
+      h: [Math.round(W.fire * 10) / 10, W.wood, Math.round(W.joy), W.party, W.closed ? 1 : 0], b: W.beds.map((b) => b.used),
+      q: q ? [q.tb, q.code, Math.round(q.left * 10), q.ids, q.n] : 0, j: j ? [r1(j.x), r1(j.z), Math.round(j.left * 10), j.ty, j.reg] : 0,
+      fx: W.fx.filter((f) => W.t - f[5] < 1.5).slice(-18).map((f) => f.slice(0, 5)),
+    };
+  }
+  /* 손님 기기: 호스트 묶음 → 거울 세계(자기 캐릭터 위치 · 재는 중인 따르기는 건드리지 않음) */
+  function unpack(W, o, mySeat) {
+    if (!o) return;
+    if (typeof o.t === 'number') { if (Math.abs(o.t - W.t) > 0.6) W.t = o.t; else W.t += (o.t - W.t) * 0.1; }
+    const setC = (c, a, mine) => {
+      if (!mine) { c.tx = a[0] / 10; c.tz = a[1] / 10; c.tyaw = a[2] / 50; if (c.x == null || dist(c.x, c.z, c.tx, c.tz) > 4) { c.x = c.tx; c.z = c.tz; } c.mv = a[6]; }
+      if (!(mine && c.lp)) c.busy = a[3] ? Object.assign({ op: OPS[a[3]], id: '', t: a[4] / 100, T: 1 }, OPS[a[3]] === 'pour' ? { f: a[4] / 100, code: a[7], hold: a[8] } : null) : null;
+      c.carry = (a[5] || []).map(itemOf);
+    };
+    if (Array.isArray(o.c)) o.c.forEach((a, s) => { if (!a || !W.ch[s]) return; setC(W.ch[s], a, s === mySeat); });
+    if (Array.isArray(o.n)) { W.np.length = Math.min(W.np.length, o.n.length); o.n.forEach((a, i) => { let c = W.np[i]; if (!c) { c = W.np[i] = newChar(-1, a[1] / 10, a[2] / 10, NPC[a[0]]); } c.kind = NPC[a[0]]; setC(c, a.slice(1), false); }); }
+    if (Array.isArray(o.g)) {
+      const byId = {}; for (const g of W.g) byId[g.id] = g;
+      W.g = o.g.map((a) => {
+        let g = byId[a[0]];
+        if (!g) g = { id: a[0], x: a[2] / 10, z: a[3] / 10, yaw: a[4] / 50, got: [] };
+        g.ty = a[1]; g.tx = a[2] / 10; g.tz = a[3] / 10; g.tyaw = a[4] / 50; g.st = a[5]; g.seat = a[6]; g.want = a[7] || []; g.patF = a[8] / 100; g.rowdy = a[9] ? 1 : 0; g.rt = a[9]; g.drinks = a[10]; g.dishes = a[11];
+        g.mv = a[12] & 1; g.cheerF = a[12] & 2 ? 1 : 0; g.t = a[12] & 4 ? 1 : 0; g.lastGot = a[13]; g.reg = a[14] || 0; g.how = HOWS[a[15]] || '';
+        g.pat = g.patF; g.pat0 = 1;
+        if (g.st === 7) { g.x = g.tx; g.z = g.tz; }
+        return g;
+      });
+      W.Lay.seats.forEach((s) => { s.g = -1; }); for (const g of W.g) if (g.seat >= 0 && g.st <= 3 && W.Lay.seats[g.seat]) W.Lay.seats[g.seat].g = g.id;
+    }
+    if (Array.isArray(o.tb)) o.tb.forEach((a, i) => { const t = W.Lay.tbs[i]; if (t) { t.dm = a[0]; t.dp = a[1]; } });
+    if (Array.isArray(o.bk)) { W.Lay.seats.forEach((s) => { s.brk = 0; }); for (const i of o.bk) if (W.Lay.seats[i]) W.Lay.seats[i].brk = 1; }
+    if (Array.isArray(o.sp)) W.sp = o.sp.map((a) => ({ id: a[0], x: a[1] / 10, z: a[2] / 10 }));
+    if (Array.isArray(o.ov)) W.ov = o.ov.map((a) => (a ? { r: DISH[a[0]].id, t: a[1] / 10, T: a[2] } : null));
+    if (Array.isArray(o.ck)) o.ck.forEach((v, i) => { if (W.ck[i]) W.ck[i].sv = v < 0 ? 0 : v; });
+    if (Array.isArray(o.ds)) DISH.forEach((d, i) => { W.dish[d.id] = o.ds[i] || 0; });
+    if (Array.isArray(o.m)) { W.mug = o.m[0]; W.plate = o.m[1]; W.tub.m = o.m[2]; W.tub.p = o.m[3]; }
+    if (Array.isArray(o.$)) { W.inc = o.$[0]; W.tip = o.$[1]; W.xp = o.$[2]; W.served = o.$[3]; W.lost = o.$[4]; }
+    if (Array.isArray(o.h)) { W.fire = o.h[0]; W.wood = o.h[1]; W.joy = o.h[2]; W.party = o.h[3]; W.closed = o.h[4]; }
+    if (Array.isArray(o.b)) o.b.forEach((v, i) => { if (W.beds[i]) W.beds[i].used = v; });
+    W.toast = o.q ? { tb: o.q[0], code: o.q[1], left: o.q[2] / 10, T: 22, ids: o.q[3], n: o.q[4] } : null;
+    W.inj = o.j ? { x: o.j[0] / 10, z: o.j[1] / 10, left: o.j[2] / 10, T: 45, ty: o.j[3], reg: o.j[4] } : null;
+    if (Array.isArray(o.fx)) { W.fxIn = o.fx; }
+  }
+
+  T.sim = { DT, DUR, ARR_END, LAST_CALL, WX, WZ, CS, GX, GZ, POUR, OVEN, FIRE, JOY, AID, SPD_P, SPD_G, SPD_R, OPS, OPI, NPC, TABLES, BAR, DOOR, STAIRS, INJ, layout, findPath, walk, makeWorld, step, clientStep, out, pack, unpack, opFor, tryUse, remoteUse, nearest, dropTop,
+    goTo, stepFree, targetPos, spotsOf, edgeDist, allTargets, itemCode, itemOf, dCode, fCode, codeNm, pending, need, stockOf, avail, ovenStage, actOf, chAct, aiTick, chooseTask, newChar, schedule };
+})();
