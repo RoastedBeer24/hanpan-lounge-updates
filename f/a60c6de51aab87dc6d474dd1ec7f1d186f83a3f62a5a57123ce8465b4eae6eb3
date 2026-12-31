@@ -1,0 +1,289 @@
+/* 거점 수호전 R2 (bedwar) — 떠 있는 섬에 깃발을 세우고 다리로 이어 보급선을 만들고, 상대 보급선을 끊으며 「거점 핵」을 부수는 2~4분대 실시간 분대전(3D, 3인칭).
+   설계: docs/BEDWAR_R2.md. 이름 · 세계 · 그림 · 글은 모두 독자.
+
+   파일 구성
+   - 이 파일: 규칙 · 도감이 쓰는 값 표(분대 · 조각 · 병과 · 소모품 · 대장간 · 종루 사건 · 지도 틀 · 섬의 사정) · 판 상태 · 결과 · 규칙 · 도감 · 표지 · L.register · 조각 읽기.
+     규칙과 도감은 게임을 열기 전에도 보이므로 값 표만 여기 둔다(글의 숫자는 모두 이 표에서 나옴).
+   - assets/bedwar/land.js 섬 모양 · 지도 만들기 / sim.js 조각 · 이동 · 싸움 / ents.js 보급선 · 종루 사건 · 물건 / bots.js 봇 / net.js 온라인 묶기 (여기까지 node에서도 돎)
+     gfx.js 화면 처리 · world.js 섬 화면 · fx.js 효과 · people.js 병사 · hud.js 화면 표시 · forge.js 대장간 창 · sound.js 소리 · view.js 조작과 판 진행 / m_*.js 모형 묶음(tools/bedwar/build.py).
+   온라인: 세계는 방장이 돌려 hostSend. 손님은 자기 몸 · 동작 · 놓기를 먼저 그리고(예측) 알림, 판정은 방장. */
+(function () {
+  'use strict';
+  const G = typeof window !== 'undefined' ? window : globalThis;
+  const L = G.Lounge;
+  const ID = 'bedwar', TITLE = '거점 수호전';
+  const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+
+  /* ======================= 분대 · 자원 ======================= */
+  const TEAMS = [
+    { k: 'r', nm: '붉은 분대', sh: '붉은', col: '#c4594a', li: '#e39a86' },
+    { k: 'b', nm: '푸른 분대', sh: '푸른', col: '#5a8dc0', li: '#a9cbe4' },
+    { k: 'g', nm: '녹색 분대', sh: '녹색', col: '#6f9a58', li: '#b4d09c' },
+    { k: 'y', nm: '황색 분대', sh: '황색', col: '#c79a3e', li: '#e8cf92' },
+  ];
+  const RES = [
+    { id: 'ing', nm: '주괴', col: '#d3cabb', d: '거점 제련로에서 저절로 들어옴. 다리 · 벽 · 소모품의 재료.' },
+    { id: 'cry', nm: '결정', col: '#62b6c0', d: '채굴 섬에 깃발을 세우고 다리로 이으면 수레가 실어 옴. 대장간 강화.' },
+    { id: 'ess', nm: '정수', col: '#a48acb', d: '가운데 종루 섬에서 나옴. 대장간 3 · 4단.' },
+  ];
+
+  /* ======================= 기본 값 ======================= */
+  const K = {
+    respawn: 5, lagT: 2, lagCore: 1.6, inv: 2.5, shield: 60, layers: [260, 260, 340], layerHold: 9, freeStone: 14, fastT: 30,
+    flagT: 3, flagR: 3.2, cartV: 6.5, cartGap: 8, cartWait: 14, cryCart: 2, essCart: 1, ingBase: 0.95, ingPer: 0.3, startIng: 34, startPer: 12,
+    hang: 3, climb: 1.1, climbNeed: 50, climbCost: 25, pull: 0.5, stomp: 0.8, parry: 0.18, stagKick: 0.8, stagParry: 0.7, stagBreak: 0.9,
+    roll: 0.46, rollCd: 1.2, rollCost: 15, st: 100, stRegen: 26, fallMax: 12, fallDelay: 1, refund: 0.5,
+    bellFirst: 90, bellGap: 90, bellWarn: 15, sinkF: 0.45, sinkCore: 1.8, lateF: 0.7, lateCore: 3.5, lastCut: 0.2, lastCore: 1.5, markCd: 10, markT: 5, gustCd: 25, gustHp: 25,
+  };
+
+  /* ======================= 놓는 조각 ======================= */
+  /* cost 주괴 · hp 튼튼함 · t 놓는 시간(초) · burn 불에 타는 배율 */
+  const PIECE = [null,
+    { id: 'canvas', nm: '천 다리', k: 'deck', cost: 1, hp: 45, t: 0.22, burn: 1.6, d: '가장 싸고 빠름. 폭풍과 불에 약함.' },
+    { id: 'plank', nm: '판자 다리', k: 'deck', cost: 2, hp: 100, t: 0.32, burn: 1, d: '값과 튼튼함이 고른 기본 다리.' },
+    { id: 'stone', nm: '석판 다리', k: 'deck', cost: 4, hp: 230, t: 0.44, burn: 0, d: '불과 폭풍을 견딤.' },
+    { id: 'steel', nm: '강판 다리', k: 'deck', cost: 7, hp: 430, t: 0.58, burn: 0, d: '가장 튼튼함. 놓는 데 오래 걸림.' },
+    { id: 'ramp', nm: '비탈', k: 'ramp', cost: 3, hp: 100, t: 0.4, burn: 1, d: '한 층(2m)을 오름. 벽 너머로 넘어가거나 높은 자리를 만듦.' },
+    { id: 'wplank', nm: '판자 벽', k: 'wall', cost: 3, hp: 110, t: 0.4, burn: 1, d: '길과 볼트를 막음. 자기 분대는 쪽문으로 지나감.' },
+    { id: 'wstone', nm: '막돌 벽', k: 'wall', cost: 5, hp: 240, t: 0.5, burn: 0, d: '불에 타지 않는 벽.' },
+    { id: 'wsteel', nm: '강판 벽', k: 'wall', cost: 9, hp: 440, t: 0.62, burn: 0, d: '폭약에도 한 번은 버팀.' },
+    { id: 'mant', nm: '화살받이', k: 'wall', low: 1, cost: 2, hp: 80, t: 0.28, burn: 0.6, d: '허리 높이. 볼트를 막고, 걸어서 넘을 수 있음.' },
+  ];
+  /* 손에 드는 갈래: 1~4 */
+  const HANDS = [{ nm: '다리', ids: [1, 2, 3, 4] }, { nm: '벽', ids: [6, 7, 8] }, { nm: '비탈', ids: [5] }, { nm: '화살받이', ids: [9] }];
+
+  /* ======================= 병과 ======================= */
+  /* combo: 이어 치기 한 번마다 { t 길이 · h 맞는 때 · dmg · r 거리 · arc 앞쪽 너비(cos) · push 밀림 · all 여럿 } · sd 조각 피해 · core 핵 피해 배율 */
+  const CLS = [
+    { id: 'shield', nm: '방패병', wp: '철퇴 · 큰 방패', hp: 140, spd: 5.0, sd: 26, core: 1, guard: 0.75, garc: -0.05, bolt: 1, build: 1,
+      combo: [{ t: 0.5, h: 0.2, dmg: 15, r: 2.4, arc: 0.35, push: 1.6 }, { t: 0.62, h: 0.27, dmg: 21, r: 2.5, arc: 0.3, push: 3.2 }],
+      sk: [{ id: 'bash', nm: '방패 돌진', cd: 10, dmg: 14, d: '앞으로 6m 밀며 전진. 걸린 상대를 크게 밀어냄.' }, { id: 'wall', nm: '방패 벽', cd: 18, d: '4초 동안 앞에서 오는 베기와 볼트를 모두 막음. 뒤에 붙은 동료도 보호. 밀쳐차기에는 열림.' }],
+      d: '길을 막고 앞을 여는 병과. 볼트를 막을 수 있는 것은 방패뿐.' },
+    { id: 'blade', nm: '돌격병', wp: '대검', hp: 120, spd: 5.6, sd: 24, core: 1.05, guard: 1.7, garc: 0.35, bolt: 0, build: 1,
+      combo: [{ t: 0.42, h: 0.15, dmg: 15, r: 2.7, arc: 0.25, push: 1.4 }, { t: 0.42, h: 0.15, dmg: 15, r: 2.7, arc: 0.25, push: 1.4 }, { t: 0.66, h: 0.28, dmg: 26, r: 2.9, arc: 0.1, push: 4.2, all: 1 }],
+      sk: [{ id: 'leap', nm: '뛰어들어 베기', cd: 9, dmg: 26, d: '보는 쪽으로 6m 도약. 끊긴 다리 두 칸을 건너뜀.' }, { id: 'whirl', nm: '칼날 폭풍', cd: 16, dmg: 12, d: '1.1초 동안 둘레를 네 번 벰. 도는 동안 밀리지 않음.' }],
+      d: '베기 피해가 가장 크고 단숨에 파고드는 병과.' },
+    { id: 'bow', nm: '석궁병', wp: '석궁', hp: 100, spd: 5.6, sd: 12, core: 0.55, guard: 2.2, garc: 0.45, bolt: 0, build: 1, draw: 0.8, dmg: [11, 33], v: [32, 56],
+      sk: [{ id: 'hook', nm: '갈고리 줄', cd: 12, d: '22m 안의 땅 · 다리에 걸어 건너감. 매달린 동료를 겨누면 끌어올림.' }, { id: 'firebolt', nm: '불화살', cd: 15, dmg: 22, d: '맞은 자리가 6초 동안 탐. 천 · 판자 다리에 강함.' }],
+      d: '멀리서 다리 위를 겨누는 병과. 당길수록 볼트가 강해짐. 가까이 붙으면 약함.' },
+    { id: 'engi', nm: '공병', wp: '망치', hp: 115, spd: 5.4, sd: 46, core: 1.5, guard: 1.9, garc: 0.35, bolt: 0, build: 1.6,
+      combo: [{ t: 0.48, h: 0.19, dmg: 13, r: 2.4, arc: 0.3, push: 1.6 }, { t: 0.64, h: 0.29, dmg: 20, r: 2.5, arc: 0.3, push: 3.6 }],
+      sk: [{ id: 'keg', nm: '폭약통', cd: 14, dmg: 44, d: '발밑에 설치. 한 번 더 누르면 터짐(반지름 4.5m). 조각과 핵에 큰 피해.' }, { id: 'turret', nm: '쇠뇌 포대', cd: 26, dmg: 12, d: '앞에 포대를 세움. 곁에서 밀쳐차기 단추로 잡고 쏨. 동료도 쓸 수 있음.' }],
+      d: '놓기와 부수기가 1.6배 빠른 병과.' },
+  ];
+  const KICK = { t: 0.55, h: 0.22, miss: 0.4, dmg: 6, r: 2.1, arc: 0.45, push: 5.6, open: 8.6 };
+
+  /* ======================= 소모품 ======================= */
+  const CONS = [
+    { id: 'band', nm: '붕대', cost: [8, 0, 0], s: '1.2초 뒤 체력 45', d: '1.2초 뒤 체력 45 회복.' },
+    { id: 'tnt', nm: '폭약통', cost: [22, 0, 0], s: '2초 뒤 폭발 · 반지름 4m', thr: 1, d: '던진 뒤 2초에 폭발(반지름 4m). 조각을 부수고 크게 밀어냄.' },
+    { id: 'span', nm: '가설교 탄', cost: [16, 0, 0], s: '천 다리 10칸을 한 번에', thr: 1, d: '보는 쪽으로 천 다리를 10칸까지 깖.' },
+    { id: 'smoke', nm: '연막', cost: [10, 0, 0], s: '8초 · 반지름 4.5m 가림', thr: 1, d: '8초 동안 반지름 4.5m를 가림. 봇도 그 너머를 못 봄.' },
+    { id: 'hook', nm: '갈고리', cost: [14, 0, 0], s: '한 번 · 떨어지는 중에도', d: '한 번 쓰는 갈고리 줄. 떨어지는 중에도 쓸 수 있음.' },
+    { id: 'fire', nm: '화염병', cost: [18, 0, 0], s: '6초 불 · 나무 조각 태움', thr: 1, d: '닿은 자리가 6초 동안 탐. 다리 위를 막거나 나무 조각을 태움.' },
+    { id: 'mend', nm: '수리 망치', cost: [14, 0, 0], s: '8m 안 수리 · 핵 겹 +60', d: '반지름 8m 안의 분대 조각을 모두 고침. 핵 곁에서는 지금 겹을 60 회복.' },
+    { id: 'bell', nm: '경보 방울', cost: [8, 0, 0], s: '7m 안 적을 5초 드러냄', d: '발밑에 놓음. 적이 7m 안에 오면 울리고 5초 동안 위치를 보여 줌.' },
+  ];
+  const CI = {}; CONS.forEach((c, i) => { CI[c.id] = i; });
+
+  /* ======================= 대장간: 세 갈래 × 4단 × 둘 중 하나 ======================= */
+  const TIER_COST = [[0, 6, 0], [0, 16, 0], [0, 28, 3], [0, 42, 6]];
+  const FORGE = [
+    { id: 'arms', nm: '무장', t: [
+      [{ id: 'edge', nm: '날 세우기', d: '근접 피해 +15%' }, { id: 'tip', nm: '촉 벼리기', d: '볼트 피해 +20% · 당기는 시간 −20%' }],
+      [{ id: 'grip', nm: '두꺼운 방패', d: '막을 때 쓰는 힘 −30%' }, { id: 'pad', nm: '가죽 덧댐', d: '받는 피해 −10%' }],
+      [{ id: 'riposte', nm: '받아치기 훈련', d: '받아치기 판정 0.18초 → 0.28초 · 비틀거림 +0.3초' }, { id: 'heel', nm: '징 박은 장화', d: '밀쳐차기 밀림 +35% · 헛친 빈틈 절반' }],
+      [{ id: 'drill', nm: '기술 숙련', d: '병과 기술 간격 −30%' }, { id: 'force', nm: '기술 강화', d: '병과 기술 피해 +35%' }],
+    ] },
+    { id: 'wall', nm: '축성', t: [
+      [{ id: 'hands', nm: '빠른 손', d: '놓는 속도 +35%' }, { id: 'nail', nm: '촘촘한 못질', d: '새로 놓는 조각의 튼튼함 +30%' }],
+      [{ id: 'cheap', nm: '자재 아끼기', d: '조각 값 −25%' }, { id: 'tar', nm: '방염칠', d: '불 · 폭풍이 조각에 주는 피해 −60%' }],
+      [{ id: 'crush', nm: '파쇄 숙련', d: '조각에 주는 피해 +35%' }, { id: 'prop', nm: '버팀목', d: '무너지기까지 1초 → 3초 · 한 번에 무너지는 칸 12 → 6' }],
+      [{ id: 'ward', nm: '핵 보호막', d: '핵 피해를 100까지 막는 보호막. 45초마다 다시 참' }, { id: 'thick', nm: '껍질 보강', d: '핵의 모든 겹 +35%(지금 겹도 회복)' }],
+    ] },
+    { id: 'move', nm: '기동', t: [
+      [{ id: 'boots', nm: '가벼운 장화', d: '이동 +8%' }, { id: 'grease', nm: '수레 기름칠', d: '수레 속도 · 빈도 +30%' }],
+      [{ id: 'grasp', nm: '질긴 손아귀', d: '매달리기 +2초 · 올라오기 40% 빠름' }, { id: 'tumble', nm: '구르기 훈련', d: '구르기 간격 −25% · 쓰는 힘 절반' }],
+      [{ id: 'swift', nm: '빠른 부활', d: '부활 5초 → 3.5초' }, { id: 'rest', nm: '거점 치료소', d: '자기 섬에서 초당 체력 +6' }],
+      [{ id: 'sally', nm: '돌격 나팔', d: '부활한 뒤 12초 동안 이동 +18%' }, { id: 'glide', nm: '비상 보급', d: '다리가 끊긴 섬에서도 수입의 40%가 들어옴' }],
+    ] },
+  ];
+  const FI = {}; FORGE.forEach((l, i) => l.t.forEach((t, j) => t.forEach((o, k) => { FI[o.id] = [i, j, k]; })));
+
+  /* ======================= 종루 사건 ======================= */
+  const BELL = [
+    { id: 'ram', nm: '공성 충각', T: 80, s: '곁에 서서 밀면 상대 핵으로 감', d: '가운데 섬에 충각 수레가 놓임. 곁에 선 분대가 밀고 감(다리가 이어져 있어야 함).', w: '벽을 부수며 가서 상대 핵을 들이받음(한 번에 50, 다섯 번까지).' },
+    { id: 'ship', nm: '비행선 보급', T: 75, s: '상자 셋 — 자기 거점으로 옮기기', d: '상자 셋이 가운데 섬 둘레에 떨어짐.', w: '들고 자기 거점으로 가면 상자마다 정수 3 · 주괴 25. 들고 있으면 베지 못하고 느림.' },
+    { id: 'golem', nm: '돌 거인', T: 85, s: '쓰러뜨린 분대 편이 됨', d: '가운데 섬에 돌 거인이 깨어남. 내려치기 전에 팔을 듦.', w: '쓰러뜨린 분대 편이 되어 석판을 놓으며 상대 핵으로 걸어감.' },
+    { id: 'storm', nm: '폭풍', T: 60, s: '천 · 판자 다리가 상함', d: '60초 동안 천 · 판자 다리가 조금씩 상함.', w: '석판과 강판은 상하지 않음. 바람이 뛰는 사람을 떠밂.' },
+    { id: 'bless', nm: '종지기의 축복', T: 60, s: '종루 곁에서 4초 버티기', d: '종루 곁에서 4초를 버틴 분대가 종을 울림.', w: '울린 분대는 60초 동안 부활이 2초.' },
+  ];
+
+  /* ======================= 지도 틀 · 섬의 사정 · 길이 ======================= */
+  const MAPS = {
+    cross: { nm: '십자 군도', sub: '넓은 종루 섬 · 대각선에 채굴 섬 넷', D: 47, cR: 11, mid: 'diag', reef: 1 },
+    pin: { nm: '바람개비', sub: '채굴 섬이 거점 오른쪽에 붙고 왼쪽은 멂', D: 47, cR: 11, mid: 'pin', reef: 1 },
+    ring: { nm: '고리 암초', sub: '작은 종루 섬을 암초가 둘러쌈 · 돌아가는 길이 많음', D: 51, cR: 9, mid: 'far', reef: 2 },
+    step: { nm: '징검 군도', sub: '거점이 멀고 징검 바위가 많음 · 다리가 짧게 끊김', D: 55, cR: 9, mid: 'diag', reef: 3 },
+  };
+  const MAP_KEYS = Object.keys(MAPS);
+  const QUIRK = [
+    { id: 'old', nm: '옛 석교', d: '채굴 섬과 종루 섬 사이에 끊긴 석교가 남아 있음' },
+    { id: 'rich', nm: '굵은 광맥', d: '마주 보는 채굴 섬 한 쌍(세 분대는 안쪽 셋)의 결정이 두 배' },
+    { id: 'drift', nm: '떠도는 바위', d: '채굴 섬 사이에 디딜 바위가 더 있음' },
+    { id: 'fort', nm: '남은 방벽', d: '거점마다 핵 둘레에 막돌 벽이 서 있음' },
+    { id: 'early', nm: '이른 종', d: '첫 종이 45초에 울림' },
+  ];
+  const LENS = { s: { nm: '짧게(6분)', T: 360, k: 0.7 }, m: { nm: '보통(10분)', T: 600, k: 1 }, l: { nm: '길게(14분)', T: 840, k: 1.35 } };
+
+  /* ======================= 아이콘(56×56 SVG 안쪽) ======================= */
+  const svgW = (inner) => '<svg viewBox="0 0 56 56" width="100%" height="100%" xmlns="http://www.w3.org/2000/svg">' + inner + '</svg>';
+  const P_ = (d, f, o) => '<path d="' + d + '" fill="' + f + '"' + (o ? ' opacity="' + o + '"' : '') + '/>', LN = (d, c, w) => '<path d="' + d + '" stroke="' + c + '" stroke-width="' + (w || 3) + '" fill="none" stroke-linecap="round" stroke-linejoin="round"/>';
+  const ST = '#d6d2c6', WD = '#a98452', DK = '#6d5236', RD = '#cf7a5c', GD = '#d9b56e';
+  const IC = {
+    canvas: P_('M5 26l23-10 23 10-23 12z', '#cdbf9f') + LN('M5 26v6l23 12 23-12v-6M16 21l23 12M28 16L5 26', DK, 2), plank: P_('M5 26l23-10 23 10-23 12z', WD) + LN('M12 23l23 12M20 19l23 12M5 26v7l23 12 23-12v-7', DK, 2),
+    stone: P_('M5 25l23-10 23 10-23 12z', '#b1ab9d') + P_('M5 25v9l23 12v-9z', '#847f74') + P_('M51 25v9L28 46v-9z', '#6b675f') + LN('M17 20l22 11M34 18L12 28', '#6b675f', 1.6), steel: P_('M5 25l23-10 23 10-23 12z', '#a7b0b4') + P_('M5 25v8l23 12v-8z', '#70797e') + P_('M51 25v8L28 45v-8z', '#5b6368') + '<g fill="#dfe5e6"><circle cx="14" cy="25" r="1.6"/><circle cx="28" cy="19" r="1.6"/><circle cx="42" cy="25" r="1.6"/><circle cx="28" cy="32" r="1.6"/></g>',
+    ramp: P_('M6 42L40 14h10v28z', WD) + LN('M14 42l8-7M24 42V28M34 42V20M6 42L40 14h10v28z', DK, 2), wplank: P_('M10 10h36v36H10z', WD) + LN('M19 10v36M28 10v36M37 10v36M8 19h40M8 37h40', DK, 2), wstone: P_('M10 10h36v36H10z', '#b1ab9d') + LN('M10 22h36M10 34h36M22 10v12M36 10v12M16 22v12M30 22v12M42 22v12M22 34v12M36 34v12', '#6b675f', 2), wsteel: P_('M10 10h36v36H10z', '#98a2a7') + LN('M10 28h36M28 10v36', '#5b6368', 2) + '<g fill="#dfe5e6"><circle cx="15" cy="15" r="1.8"/><circle cx="41" cy="15" r="1.8"/><circle cx="15" cy="41" r="1.8"/><circle cx="41" cy="41" r="1.8"/></g>', mant: P_('M8 26h40v18H8z', WD) + LN('M8 32h40M8 38h40M14 22v24M42 22v24', DK, 2.4) + LN('M20 10l8 14M34 8l-3 16', ST, 1.8),
+    mace: P_('M31 8l6-3 5 4 6 1 1 6 3 5-4 4-1 6-6 1-5 3-4-4-6-1-1-6-3-5 4-4z', ST) + LN('M30 28L10 48', DK, 5), bash: P_('M18 8h22c3 14 1 28-11 38C17 36 15 22 18 8z', '#9aa4a8') + LN('M4 18h8M2 28h9M5 38h8', GD, 3) + LN('M29 14v24M20 24h18', '#5b6368', 2.4), wall: P_('M8 12h18v32H8z', '#8f999d') + P_('M30 12h18v32H30z', '#a9b3b6') + LN('M17 16v24M39 16v24', '#5b6368', 2.4),
+    sword: P_('M47 7l2 2-3 9-22 22-8-8 22-22z', ST) + LN('M12 30l14 14M18 38L8 48', DK, 5), leap: LN('M8 40C14 14 30 10 42 22', GD, 3) + P_('M48 30l-14-2 9-10z', GD) + LN('M30 48L46 32', ST, 4), whirl: LN('M10 30a18 14 0 1 1 12 13', ST, 4) + LN('M18 30a10 7 0 1 1 8 7', GD, 3) + P_('M16 40l10-2-5 10z', ST),
+    xbow: LN('M10 18c8-12 28-12 36 0', ST, 4) + LN('M10 18l18 8 18-8', '#efe9da', 1.6) + LN('M28 12v36', WD, 5) + P_('M28 4l4 8h-8z', ST), hook: LN('M10 46C20 40 24 30 28 20', WD, 2.6) + LN('M28 20c-9-3-9-14 0-14M28 20c9-3 9-14 0-14M28 6v16', ST, 3.4), firebolt: LN('M10 46L36 20', WD, 3) + P_('M36 20c-2-8 6-9 5-16 8 5 9 14 4 19-4 4-9 2-9-3z', RD) + P_('M39 19c0-4 3-5 3-8 3 4 3 8 0 10-2 1-3 0-3-2z', GD),
+    hammer: P_('M12 10l22-4 4 14-22 5z', ST) + LN('M28 22l8 26', DK, 5), keg: P_('M14 14c10-4 18-4 28 0v30c-10 4-18 4-28 0z', WD) + LN('M13 21c10 3 20 3 30 0M13 37c10 3 20 3 30 0', '#5b6368', 3) + LN('M28 11c0-6 6-6 8-8', GD, 2.4), turret: LN('M28 26L14 48M28 26l14 22M28 26v20', DK, 4) + LN('M8 20c10-10 30-10 40 0', ST, 4) + LN('M28 8v20', WD, 5),
+    band: P_('M12 20l24-10 10 22-24 12z', '#e9e1cf') + LN('M23 26l12-5M26 18l6 12', RD, 4), tnt: P_('M14 16h28v28H14z', '#b0644a') + LN('M14 24h28M14 36h28', '#e9e1cf', 3) + LN('M28 16c0-8 8-6 9-12', GD, 2.4), span: LN('M6 40c14 6 30 6 44 0', WD, 4) + LN('M10 40V24M46 40V24M10 24c12 10 24 10 36 0', DK, 2.6) + LN('M14 12h20', GD, 3) + P_('M42 12l-9 5V7z', GD), smoke: '<g fill="#b9bab4"><circle cx="20" cy="30" r="11"/><circle cx="34" cy="24" r="13"/><circle cx="40" cy="36" r="9"/><circle cx="26" cy="38" r="9"/></g>', fire: P_('M20 50c-10-8-6-18 2-26 0 5 2 7 4 8C24 22 30 14 34 6c2 12 14 18 10 32-2 8-8 12-12 12z', RD) + P_('M26 48c-5-5-2-11 3-16 1 5 7 8 5 14-1 3-3 4-5 4z', GD), mend: LN('M14 42L34 22', DK, 5) + P_('M28 10l18 14-5 6-18-14z', ST) + LN('M40 40v10M35 45h10', '#8fc08a', 3.4), bell: P_('M28 8c12 0 12 12 14 26l4 6H10l4-6c2-14 2-26 14-26z', GD) + '<circle cx="28" cy="45" r="4" fill="#a8854a"/>',
+    arms: LN('M12 10l30 30M44 10L14 40', ST, 5) + LN('M36 44l8-8M12 36l8 8', DK, 4), wallL: P_('M6 24h10v-8h8v8h8v-8h8v8h10v24H6z', '#a69f90') + LN('M6 34h44M20 34v14M34 24v10', '#6b675f', 2), move: P_('M14 8h14v20l18 8v10H12z', '#a5855c') + LN('M12 40h34M18 16h8', DK, 2.6),
+    ram: P_('M6 24h34l10 6-10 6H6z', WD) + P_('M40 22l12 8-12 8z', ST) + '<g fill="#6d5236"><circle cx="14" cy="42" r="6"/><circle cx="34" cy="42" r="6"/></g>', ship: '<ellipse cx="28" cy="18" rx="22" ry="11" fill="#bba47c"/>' + LN('M14 27l6 10M42 27l-6 10', DK, 2) + P_('M18 37h20l-3 9H21z', WD), golem: P_('M18 8h20v14h10v18h-8v10H30V40h-4v10H16V40H8V22h10z', '#a69f90') + '<g fill="#7fc7cc"><rect x="22" y="13" width="4" height="4"/><rect x="31" y="13" width="4" height="4"/></g>', storm: LN('M6 20h30c10 0 8-12 0-11M6 30h38c9 0 8 12 0 11M6 40h20', '#b7c4ca', 3.6), bless: P_('M28 6c10 0 11 10 12 22l4 6H12l4-6c1-12 2-22 12-22z', GD) + LN('M28 34v14M8 14l5 5M48 14l-5 5', GD, 3),
+    ing: P_('M14 22h28l8 18H6z', '#d3cabb') + P_('M14 22h28l3 6H11z', '#f0eadd'), cry: P_('M28 4l12 14-6 30H22l-6-30z', '#62b6c0') + P_('M28 4l12 14H28z', '#b5e4e6'), ess: '<circle cx="28" cy="28" r="15" fill="#a48acb"/><circle cx="23" cy="22" r="5" fill="#dccdf0"/>' + LN('M28 4v6M28 46v6M4 28h6M46 28h6', '#a48acb', 3),
+    core: P_('M28 4l14 18-14 28-14-28z', '#d9b56e') + P_('M28 4l14 18H28z', '#f3e1b4') + LN('M6 30a24 10 0 0 0 44 0', ST, 3), flag: LN('M14 6v44', DK, 4) + P_('M16 8h28l-7 9 7 9H16z', RD), cart: P_('M10 24h36l-4 14H14z', WD) + LN('M4 12h48M28 12v12', DK, 3) + '<circle cx="18" cy="43" r="5" fill="#6b675f"/><circle cx="38" cy="43" r="5" fill="#6b675f"/>', isle: P_('M6 24c10-8 34-8 44 0-4 10-12 24-22 28C18 46 10 34 6 24z', '#8d877b') + P_('M6 24c10-8 34-8 44 0-10 6-34 6-44 0z', '#8f9a63'), hang: LN('M6 14h26', '#a69f90', 6) + LN('M30 16v10', ST, 4) + '<circle cx="34" cy="24" r="5" fill="#d6d2c6"/>' + LN('M32 30v12M32 42l-4 8M32 42l5 8', ST, 4),
+    anvil: P_('M6 18h12v-4h32v8c-8 0-12 4-14 8v6h6v8H16v-8h6v-6C16 30 8 28 6 18z', ST) + LN('M20 18h28', '#e6ecee', 3) + LN('M34 4l10 6M38 10l-14-4', GD, 4),
+    up1: P_('M28 8l16 18H34v20H22V26H12z', GD),
+    guard: P_('M12 10c10 0 14-4 16-4s6 4 16 4c2 18-4 32-16 40C16 42 10 28 12 10z', '#9aa4a8') + LN('M28 12v30M18 22h20', '#5b6368', 3), kick: LN('M16 8l4 18 20 6', ST, 8) + LN('M42 18l6 4M44 38l6-1M40 46l4 5', GD, 3), roll: LN('M42 18a17 17 0 1 0 3 16', ST, 5) + P_('M49 10l-1 15-13-6z', ST), build: P_('M6 34l12-6 12 6-12 6zM26 24l12-6 12 6-12 6z', WD) + LN('M18 28v-8M14 24l4-6 4 6', GD, 3), atk: P_('M47 7l2 2-3 9-22 22-8-8 22-22z', ST) + LN('M12 30l14 14M18 38L8 48', DK, 5), jump: LN('M14 42l14-14 14 14M14 28l14-14 14 14', ST, 5),
+  };
+  const CIC = { band: 'band', tnt: 'tnt', span: 'span', smoke: 'smoke', hook: 'hook', fire: 'fire', mend: 'mend', bell: 'bell' }, WIC = ['mace', 'sword', 'xbow', 'hammer'];
+
+  /* ======================= 판 상태 ======================= */
+  function teamsOf(n, T, fill) {
+    T = clamp(T | 0 || 2, 2, Math.min(4, n)); const tm = [];
+    if (fill === 'blk') { const per = Math.ceil(n / T); for (let i = 0; i < n; i++) tm.push(Math.min(T - 1, Math.floor(i / per))); } else for (let i = 0; i < n; i++) tm.push(i % T);
+    return { T, tm };
+  }
+  function init(players, opts) {
+    opts = opts || {}; const n = players.length, R = Math.random, { T, tm } = teamsOf(n, +opts.teams || 2, opts.fill), map = MAPS[opts.map] ? opts.map : MAP_KEYS[Math.floor(R() * MAP_KEYS.length)], qi = QUIRK.findIndex((q) => q.id === opts.quirk);
+    return { v: 2, rid: 1 + Math.floor(R() * 1e6), seed: 1 + Math.floor(R() * 2e9), n, T, tm, map, quirk: qi >= 0 ? qi : opts.quirk === 'none' ? -1 : Math.floor(R() * QUIRK.length), len: LENS[opts.len] ? opts.len : 'm', nm: players.map((p) => String(p.name || '').slice(0, 12)), ai: players.map((p) => !!p.ai), lv: players.map((p) => (p.ai ? p.lv || 2 : 0)), ph: 'play', seq: 1, res: null };
+  }
+  function result(s) {
+    if (!s || s.ph !== 'done' || !s.res) return null; const r = s.res, st = r.st || [], winners = []; for (let i = 0; i < s.n; i++) if (s.tm[i] === r.win) winners.push(i); const col = (k) => st.map((x) => String(x ? x[k] || 0 : 0)), hl = [];
+    hl.push(r.win >= 0 ? TEAMS[r.win].nm + ' 승리 — ' + (r.why || '마지막까지 남음') : r.why || '무승부'); if (r.time) hl.push('판 시간 ' + Math.floor(r.time / 60) + '분 ' + Math.round(r.time % 60) + '초');
+    const top = (k) => { let b = -1; st.forEach((x, i) => { if (x && x[k] > 0 && (b < 0 || x[k] > st[b][k])) b = i; }); return b; }, c = top('c'), u = top('pu'); if (c >= 0) hl.push('핵 피해 가장 많음: ' + s.nm[c] + ' ' + st[c].c); if (u >= 0) hl.push('동료 구조 가장 많음: ' + s.nm[u] + ' ' + st[u].pu + '번');
+    return { winners, title: r.win >= 0 ? TEAMS[r.win].nm + ' 승리' : '무승부', text: MAPS[s.map].nm, highlights: hl.slice(0, 4), stats: [{ label: '분대', values: s.tm.map((t) => TEAMS[t].sh), best: false }, { label: '쓰러뜨림', values: col('k') }, { label: '쓰러짐', values: col('d'), low: true }, { label: '핵 피해', values: col('c') }, { label: '세운 깃발', values: col('cp') }, { label: '놓은 조각', values: col('p') }, { label: '부순 조각', values: col('b') }, { label: '동료 구조', values: col('pu') }] };
+  }
+  function hint(st, seat) {
+    if (!st) return null; const o = ['거점 수호전 · ' + MAPS[st.map].nm + (QUIRK[st.quirk] ? ' · ' + QUIRK[st.quirk].nm : '')];
+    if (seat >= 0 && st.tm) o.push('내 분대: ' + TEAMS[st.tm[seat]].nm + '. 핵이 있는 동안은 쓰러져도 ' + K.respawn + '초 뒤 부활.');
+    o.push('R로 놓기 손 → 왼쪽 단추를 누른 채 걸으면 다리가 이어 깔림.'); o.push('채굴 섬에 깃발(' + K.flagT + '초) → 자기 거점까지 다리로 이으면 결정이 들어옴.'); o.push('베기는 밀쳐차기를, 밀쳐차기는 막기를, 막기는 베기를 이김.'); o.push('자기 섬에서 B로 대장간. 상대 핵은 껍질 둘과 심.'); return o;
+  }
+
+  /* ======================= 규칙 · 도감(값은 위 표에서) ======================= */
+  const costTxt = (c) => { const o = []; for (let i = 0; i < 3; i++) if (c[i]) o.push(RES[i].nm + ' ' + c[i]); return o.join(' · '); }, pct = (v) => Math.round(v * 100) + '%';
+  const RULES = [
+    { h: '목표', p: ['떠 있는 섬마다 한 분대가 자리 잡고, 다리를 놓아 건너가 상대 분대의 「거점 핵」을 부숩니다.', '핵이 있는 분대는 쓰러져도 ' + K.respawn + '초 뒤 부활합니다. 핵을 잃으면 더 부활하지 못합니다.', '마지막까지 남은 분대가 이깁니다. 시간이 다 되면 핵이 가장 온전한 분대가 이기고, 같으면 더 많이 쓰러뜨린 분대, 그것도 같으면 피해를 더 준 분대가 이깁니다. 모두 같으면 무승부입니다.', '2~4분대 · 2~8명. 한 기기에 한 명이고 빈자리는 AI가 맡습니다.'] },
+    { h: '보급선', p: ['주괴는 자기 거점에서 늘 저절로 들어옵니다(초당 ' + K.ingBase + ' + 분대원마다 ' + K.ingPer + '). 분대가 함께 씁니다.', '채굴 섬의 깃발 자리에 ' + K.flagT + '초 서 있으면 분대 깃발이 섭니다. 그 섬에서 자기 거점까지 다리가 이어지면 수레가 ' + K.cartGap + '초마다 결정 ' + K.cryCart + '를 싣고 옵니다. 가운데 종루 섬은 정수 ' + K.essCart + '.', '다리가 끊기면 수입이 멈춥니다. 길이 둘이면 하나가 끊겨도 이어집니다.', '상대 수레에 닿으면 실린 것을 뺏습니다.'] },
+    { h: '놓기', p: ['놓기 손(R)에서 누른 채 허공 쪽으로 걸으면 다리가 이어 깔리고, 가장자리에서 발이 멈춥니다.', '1 다리(다시 누르면 재질이 바뀜) · 2 벽 · 3 비탈 · 4 화살받이. 재질은 ' + PIECE.slice(1, 5).map((p) => p.nm + ' ' + p.cost).join(' · ') + '(주괴).', '조각은 맞을수록 금이 가고, 땅에 이어지지 않은 다리는 ' + K.fallDelay + '초 흔들리다 무너집니다(한 번에 최대 ' + K.fallMax + '칸).', '자기 분대 벽은 쪽문으로 지나갑니다. 놓기 손에서 막기 단추를 누르면 자기 조각을 걷고 값의 절반을 돌려받습니다.'] },
+    { h: '싸움', p: ['베기는 밀쳐차기를 끊고, 밀쳐차기는 막기를 열고, 막기는 베기를 막습니다.', '막기는 힘을 씁니다. 맞기 바로 전(' + K.parry + '초 안)에 막으면 받아치기 — 상대가 ' + K.stagParry + '초 비틀거립니다.', '구르기는 잠깐 맞지 않고 다리의 한 칸 빈틈을 넘습니다. ' + K.rollCd + '초 간격.', '보통 베기로는 조금만 밀립니다. 크게 밀리는 것은 비틀거릴 때 · 밀쳐차기 · 폭발뿐입니다.', '볼트는 방패병만 막을 수 있습니다. 벽과 화살받이 뒤로 숨거나 굴러서 피합니다.'] },
+    { h: '매달리기', p: ['가장자리에서 떨어지면 끝을 붙잡습니다. ' + K.hang + '초 안에 힘이 절반을 넘으면 공격 단추로 스스로 올라옵니다(' + K.climb + '초).', '동료가 곁에서 밀쳐차기 단추(F)를 누르면 ' + K.pull + '초 만에 끌어올립니다. 석궁병의 갈고리 줄은 멀리서도 됩니다.', '적이 같은 단추로 ' + K.stomp + '초 밟으면 떨어집니다. 떨어지면 ' + K.respawn + '초 뒤 부활.'] },
+    { h: '병과', p: CLS.map((c) => c.nm + '(' + c.wp + ', 체력 ' + c.hp + ') — ' + c.sk.map((s) => s.nm + ': ' + s.d).join(' ')).concat(['시작할 때 고르고, 보호막 ' + K.shield + '초 동안 자기 섬에서는 바로 바뀝니다. 그 뒤에 고르면 다음 부활부터입니다. 마지막에 고른 병과는 이 기기에 기억됩니다.']) },
+    { h: '대장간', p: ['자기 섬에서 B. 창 하나에 분대 강화와 소모품이 모두 보이고 누르면 바로 삽니다.', '강화는 ' + FORGE.map((f) => f.nm).join(' · ') + ' 세 갈래 네 단. 단마다 둘 중 하나만 고르고 분대 전체에 적용됩니다. 값은 ' + TIER_COST.map((c, i) => (i + 1) + '단 ' + costTxt(c)).join(' / ') + '.', '소모품은 한 사람이 두 개까지 지니고 X · C로 씁니다. ' + CONS.map((c) => c.nm).join(' · ') + '.'] },
+    { h: '종루', p: ['첫 종은 ' + K.bellFirst + '초, 그 뒤 ' + K.bellGap + '초마다 가운데 섬에서 큰 일이 하나 일어납니다. ' + K.bellWarn + '초 전에 무엇인지 알려 줍니다.'].concat(BELL.map((b) => b.nm + ' — ' + b.d + ' ' + b.w)) },
+    { h: '핵', p: ['처음 ' + K.shield + '초는 보호막이 있습니다. 그 뒤 껍질 ' + K.layers[0] + ' · 껍질 ' + K.layers[1] + ' · 심 ' + K.layers[2] + '을 차례로 부숩니다.', '껍질이 깨지면 둘레의 적이 밀려나고, 그 분대는 공짜 석판 ' + K.freeStone + '장과 ' + K.fastT + '초 동안 두 배 빠른 놓기를 받습니다. ' + K.layerHold + '초 동안 핵은 상하지 않습니다.', '껍질이 상대보다 더 깨진 분대는 부활이 ' + K.lagT + '초 빠르고, 덜 깨진 핵에 주는 피해가 ' + K.lagCore + '배입니다.', '판의 ' + pct(K.sinkF) + '부터 거점과 종루 사이에 바위가 솟고 채굴 섬이 가라앉습니다. 그때부터 핵이 받는 피해가 ' + K.sinkCore + '배, ' + pct(K.lateF) + '부터 ' + K.lateCore + '배.'] },
+    { h: '결사 · 망루의 혼', p: ['핵을 잃은 분대는 결사 상태가 됩니다. 받는 피해 −' + pct(K.lastCut) + ', 핵에 주는 피해 +' + pct(K.lastCore - 1) + '.', '결사 뒤에 쓰러지면 망루의 혼이 되어 날아다닙니다. 적 하나를 ' + K.markT + '초 드러내거나(' + K.markCd + '초 간격), 동료들에게 체력 ' + K.gustHp + '을 채우는 바람을 보냅니다(' + K.gustCd + '초 간격).'] },
+    { h: '조작', p: ['PC: WASD 이동 · 마우스 시점 · 왼쪽 단추 공격 · 오른쪽 단추 막기(누르고 있기) · F 밀쳐차기/당기기/밟기 · Shift 구르기 · Space 점프 · Q · E 기술 · R 놓기 손 · 1~4 조각 · X · C 소모품 · B 대장간 · Tab 현황.', '석궁은 공격을 누르고 있다가 놓으면 나갑니다.', '터치(가로 화면): 왼쪽 막대 이동 · 오른쪽 끌기 시점 · 단추로 공격 · 막기 · 차기 · 구르기 · 기술 · 놓기. 가까운 적을 저절로 겨눕니다.', '게임패드와 키는 「조작 설정」에서 바꿉니다.'] },
+    { h: '지도', p: MAP_KEYS.map((k) => MAPS[k].nm + ' — ' + MAPS[k].sub).concat(['판마다 섬의 사정이 하나 붙습니다: ' + QUIRK.map((q) => q.nm + '(' + q.d + ')').join(' · ') + '.', '두 분대 · 네 분대는 마주 보는 배치, 세 분대는 서로 같은 거리의 삼각 배치입니다. 세 분대일 때 채굴 섬은 이웃한 두 거점 사이마다 하나, 폐허 채굴 섬은 그 바깥에 하나씩 있습니다.']) },
+    { h: 'AI', p: ['난이도는 자리마다 쉬움 · 보통 · 어려움. 쉬움은 반응이 느리고 막기 · 받아치기 · 구르기가 드물며, 어려움은 상대 동작을 보고 고릅니다.', '깃발 · 다리 잇기 · 끊기 · 종루 · 수비 · 핵 가운데 그때 형편에 맞는 일을 고르고, 버릇은 판마다 다릅니다.'] },
+    { h: '그래픽 · 만든 사람', p: ['설정 화면 「그래픽 품질」: 낮음 · 보통 · 높음.', '섬 · 병사 · 물건은 모두 코드로 만든 모형. 효과음은 앱 합성음. 3D 엔진: three.js (MIT). 출처: app/assets/bedwar/CREDITS.txt'] },
+  ];
+  function codexData() {
+    const r = (ic, name, tag, desc) => ({ icon: svgW(IC[ic] || ''), name, tag, desc });
+    return [
+      { h: '병과', p: ['부활마다 바꿀 수 있음.'], rows: [].concat(...CLS.map((c, i) => [r(WIC[i], c.nm, '체력 ' + c.hp + ' · 이동 ' + c.spd, c.wp + (c.combo ? ' — 피해 ' + c.combo.map((q) => q.dmg).join(' · ') : ' — 피해 ' + c.dmg[0] + '~' + c.dmg[1] + '(당긴 만큼)') + '. ' + c.d)].concat(c.sk.map((s) => r(s.id === 'wall' ? 'wall' : s.id, s.nm, c.nm + ' · ' + s.cd + '초', (s.dmg ? '피해 ' + s.dmg + '. ' : '') + s.d))))) },
+      { h: '싸움', p: ['베기 > 밀쳐차기 > 막기 > 베기.'], rows: [r('guard', '막기', '힘 ' + K.st, '방패병은 힘을 가장 적게 쓰고 볼트도 막음. 힘이 다하면 ' + K.stagBreak + '초 비틀거림.'), r('atk', '받아치기', K.parry + '초', '맞기 직전에 막으면 때린 쪽이 비틀거림. 방패 돌진 · 셋째 베기는 받아칠 수 없음.'), r('kick', '밀쳐차기', '피해 ' + KICK.dmg, '막는 상대를 열고 크게 밀어냄. 헛치면 ' + KICK.miss + '초 빈틈.'), r('roll', '구르기', K.rollCd + '초 간격', '힘 ' + K.rollCost + '. 잠깐 맞지 않고 한 칸 빈틈을 넘음.'), r('hang', '매달리기', K.hang + '초', '힘 ' + K.climbNeed + ' 이상이면 스스로 올라옴. 동료가 당기면 ' + K.pull + '초.')] },
+      { h: '조각', p: ['공병은 놓기와 부수기가 1.6배 빠름.'], rows: PIECE.slice(1).map((p) => r(p.id, p.nm, '주괴 ' + p.cost, '튼튼함 ' + p.hp + ' · 놓는 시간 ' + p.t + '초 · ' + (p.burn ? '불에 탐' + (p.burn > 1 ? '(잘 탐)' : '') : '불에 타지 않음') + '. ' + p.d)) },
+      { h: '소모품', p: ['두 칸. X · C로 씀.'], rows: CONS.map((c) => r(CIC[c.id], c.nm, costTxt(c.cost), c.d)) },
+      { h: '대장간', p: TIER_COST.map((c, i) => (i + 1) + '단 — ' + costTxt(c)), rows: [].concat(...FORGE.map((f, i) => [].concat(...f.t.map((t, j) => t.map((o) => r(['arms', 'wallL', 'move'][i], o.nm, f.nm + ' ' + (j + 1) + '단', o.d)))))) },
+      { h: '종루', p: ['판마다 순서가 다름. ' + K.bellWarn + '초 전에 알림.'], rows: BELL.map((b) => r(b.id, b.nm, b.T + '초', b.d + ' ' + b.w)) },
+      { h: '자원 · 핵', p: [], rows: RES.map((x) => r(x.id, x.nm, '자원', x.d)).concat([r('flag', '깃발', K.flagT + '초', '곁에 서 있으면 섬. 적이 같이 있으면 멈춤.'), r('cart', '도르래 수레', K.cartGap + '초마다', '결정 ' + K.cryCart + '(종루 섬은 정수 ' + K.essCart + '). 끊긴 곳에서 ' + K.cartWait + '초 기다리다 떨어짐.'), r('core', '거점 핵', K.layers.join(' · '), '껍질 둘과 심. 처음 ' + K.shield + '초는 보호막.')]) },
+      { h: '섬', p: ['지도와 섬의 사정은 판마다 무작위.'], rows: MAP_KEYS.map((k) => r('isle', MAPS[k].nm, '지도', MAPS[k].sub)).concat(QUIRK.map((q) => r('isle', q.nm, '섬의 사정', q.d))) },
+    ];
+  }
+
+  /* ======================= 표지 (640×360) ======================= */
+  function preview(cv) {
+    const g = cv.getContext('2d'), w = cv.width, h = cv.height; const dr = (im) => { const s = Math.max(w / im.width, h / im.height); g.drawImage(im, (w - im.width * s) / 2, (h - im.height * s) / 2, im.width * s, im.height * s); cap(); };
+    const cap = () => { const q = g.createLinearGradient(0, h - 90, 0, h); q.addColorStop(0, 'rgba(14,16,20,0)'); q.addColorStop(1, 'rgba(14,16,20,.86)'); g.fillStyle = q; g.fillRect(0, h - 90, w, 90); g.fillStyle = '#efe6d2'; g.font = '30px "Black Han Sans","IBM Plex Sans KR",sans-serif'; g.textBaseline = 'middle'; g.fillText(TITLE, 24, h - 30); g.font = '14px "IBM Plex Sans KR",sans-serif'; g.fillStyle = 'rgba(239,230,210,.78)'; g.fillText('다리로 보급선을 잇고 상대의 핵을 부수는 분대전', 206, h - 29); };
+    const sky = g.createLinearGradient(0, 0, 0, h); sky.addColorStop(0, '#7f8a92'); sky.addColorStop(0.6, '#a9aaa4'); sky.addColorStop(1, '#8d9192'); g.fillStyle = sky; g.fillRect(0, 0, w, h); cap();
+    if (typeof Image === 'function') { const im = new Image(); im.onload = () => dr(im); im.src = 'assets/bedwar/cover.webp'; }
+  }
+
+  /* ======================= 입구 화면 (3D 불러오기) ======================= */
+  const TIERS = [{ id: 'low', nm: '낮음', tip: '그림자 없음 · 배율 낮게 — 끊길 때' }, { id: 'mid', nm: '보통', tip: '해 그림자 · 풀 보통' }, { id: 'high', nm: '높음', tip: '고운 그림자 · 풀 많음' }];
+  const store = { get(k, d) { try { const v = localStorage.getItem('bedwar.' + k); return v == null ? d : v; } catch (e) { return d; } }, set(k, v) { try { localStorage.setItem('bedwar.' + k, v); } catch (e) {} } };
+  function touchOnly() { try { if (L && typeof L.touchOnly === 'function') return !!L.touchOnly(); return typeof matchMedia === 'function' && matchMedia('(pointer:coarse)').matches; } catch (e) { return false; } }
+  function gfxTier() { const v = store.get('gfx', ''); if (TIERS.some((t) => t.id === v)) return v; if (L && L.debug && L.debug.noTut) return 'low'; return touchOnly() ? 'low' : 'mid'; }
+  const scripts = {};
+  function loadScript(src) {
+    if (!scripts[src]) scripts[src] = new Promise((ok, no) => { const el = document.createElement('script'); el.src = src; el.async = true; el.onload = () => ok(); el.onerror = () => { delete scripts[src]; no(new Error('불러오기 실패: ' + src)); }; document.head.appendChild(el); });
+    return scripts[src];
+  }
+  const A_ = 'assets/bedwar/', PARTS = ['land', 'sim', 'ents', 'bots', 'net', 'gfx', 'actors', 'world', 'fx', 'people', 'sound', 'hud', 'forge', 'view'], MODELS = ['m_tex', 'm_land', 'm_objs', 'm_chars'];
+  function loadCore(prog) {
+    let n = 0; const one = (s) => loadScript(A_ + s + '.js').then(() => prog(0.1 + 0.75 * ++n / (PARTS.length + MODELS.length)));
+    return (G.THREE ? Promise.resolve() : loadScript('assets/hyperrace/lib/three.min.js')).then(() => Promise.all(MODELS.map(one))).then(() => PARTS.reduce((p, s) => p.then(() => one(s)), Promise.resolve()));
+  }
+  function webglOK() { try { const c = document.createElement('canvas'); return !!(c.getContext('webgl2') || c.getContext('webgl')); } catch (e) { return false; } }
+  const CONTROLS = [
+    { id: 'up', label: '앞으로', keys: ['KeyW'], pad: ['ly-'] }, { id: 'down', label: '뒤로', keys: ['KeyS'], pad: ['ly+'] }, { id: 'left', label: '왼쪽', keys: ['KeyA'], pad: ['lx-'] }, { id: 'right', label: '오른쪽', keys: ['KeyD'], pad: ['lx+'] },
+    { id: 'camL', label: '시점 왼쪽(마우스 대신)', keys: ['ArrowLeft'], pad: ['rx-'] }, { id: 'camR', label: '시점 오른쪽', keys: ['ArrowRight'], pad: ['rx+'] }, { id: 'camU', label: '시점 위', keys: ['ArrowUp'], pad: ['ry-'] }, { id: 'camD', label: '시점 아래', keys: ['ArrowDown'], pad: ['ry+'] },
+    { id: 'atk', label: '공격 · 놓기 (마우스 왼쪽)', keys: ['KeyJ'], pad: ['rt'] }, { id: 'guard', label: '막기 · 걷기 (마우스 오른쪽)', keys: ['KeyK'], pad: ['lt'] }, { id: 'kick', label: '밀쳐차기 · 당기기 · 밟기 · 포대', keys: ['KeyF'], pad: ['x'] }, { id: 'roll', label: '구르기', keys: ['ShiftLeft', 'ShiftRight'], pad: ['b'] }, { id: 'jump', label: '점프', keys: ['Space'], pad: ['a'] },
+    { id: 'sq', label: '첫째 기술', keys: ['KeyQ'], pad: ['lb'] }, { id: 'se', label: '둘째 기술', keys: ['KeyE'], pad: ['rb'] }, { id: 'build', label: '놓기 손 바꾸기', keys: ['KeyR'], pad: ['y'] },
+    { id: 'p1', label: '다리(다시 누르면 재질)', keys: ['Digit1'], pad: ['down'] }, { id: 'p2', label: '벽(다시 누르면 재질)', keys: ['Digit2'], pad: [] }, { id: 'p3', label: '비탈', keys: ['Digit3'], pad: [] }, { id: 'p4', label: '화살받이', keys: ['Digit4'], pad: [] },
+    { id: 'i1', label: '소모품 하나', keys: ['KeyX'], pad: ['left'] }, { id: 'i2', label: '소모품 둘', keys: ['KeyC'], pad: ['right'] }, { id: 'shop', label: '대장간', keys: ['KeyB'], pad: ['up'] }, { id: 'score', label: '현황(누르고 있기)', keys: ['Tab'], pad: ['back'] },
+  ];
+
+  const API = { ID, TITLE, TEAMS, RES, K, PIECE, HANDS, CLS, KICK, CONS, CI, TIER_COST, FORGE, FI, BELL, MAPS, MAP_KEYS, QUIRK, LENS, IC, CIC, WIC, svgW, costTxt, TIERS, store, gfxTier, touchOnly, clamp, teamsOf, init, result, hint, codexData };
+
+  function mount(root, api) {
+    const h = L.h; let view = null, dead = false, last = null, lastPrev = null;
+    const fill = h('div', { style: { width: '6%', height: '100%', background: '#d9b56e', transition: 'width .2s' } }), t2 = h('div', { style: { fontSize: '13px', opacity: '.75' }, text: '섬을 띄우는 중' });
+    const box = h('div', { style: { position: 'absolute', inset: '0', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '12px', background: 'linear-gradient(#59626a,#2a2f35)', color: '#efe6d2', zIndex: 5, textAlign: 'center', padding: '16px' } }, h('div', { style: { fontFamily: 'var(--f-display)', fontSize: '30px', letterSpacing: '2px' }, text: TITLE }), t2, h('div', { style: { width: '220px', height: '4px', borderRadius: '2px', background: 'rgba(255,240,210,.16)', overflow: 'hidden' } }, fill));
+    root.append(box); const prog = (f, txt) => { fill.style.width = Math.round(clamp(f, 0.05, 1) * 100) + '%'; if (txt) t2.textContent = txt; };
+    if (!webglOK()) prog(1, '이 기기(브라우저)에서는 3D 그래픽(WebGL)을 켤 수 없습니다.');
+    else loadCore(prog).then(() => { if (dead) return; prog(0.88, '거점을 세우는 중'); view = API.view.mount(root, api, { progress: prog, ready() { box.remove(); } }); if (last) view.update(last, lastPrev); }).catch((e) => { prog(1, '3D 파일을 불러오지 못했습니다. (' + (e && e.message || e) + ')'); if (typeof console !== 'undefined') console.error(e); });
+    return { update(s, p) { last = s; lastPrev = p; if (view) view.update(s, p); }, destroy() { dead = true; if (view) view.destroy(); box.remove(); }, pause() { if (view && view.pause) view.pause(); }, resume() { if (view && view.resume) view.resume(); } };
+  }
+
+  const ICON = '<path d="M4 34h18l-3 8-6 6-6-6z" fill="currentColor" opacity=".55"/><path d="M34 30h18l-3 8-6 6-6-6z" fill="currentColor" opacity=".55"/><rect x="4" y="31" width="18" height="3" fill="currentColor"/><rect x="34" y="27" width="18" height="3" fill="currentColor"/><path d="M22 32l12-3" stroke="currentColor" stroke-width="3" stroke-dasharray="4 2"/><path d="M43 8l5 8-5 10-5-10z" fill="currentColor"/><path d="M13 14l4 7-4 8-4-8z" fill="currentColor" opacity=".8"/>';
+
+  if (L) L.register({
+    id: ID, name: TITLE, tag: '3D 분대전', cat: '아케이드', icon: ICON, tint: '#3a4148',
+    blurb: '떠 있는 섬에 깃발을 세우고 다리로 이어 보급선을 만듭니다. 상대 보급선을 끊고, 다리 위에서 베고 막고 차 내며 건너가 거점 핵을 부숩니다. 네 병과 · 종루의 다섯 사건 · 2~4분대 · 2~8명.',
+    time: '6–14분', landscape: true, realtime: true, aiDelay: 0, mood: 'drums', sidePanel: false, contextMenu: true, menuCorner: 'tr', minPlayers: 2, maxPlayers: 8, defaultPlayers: 4,
+    options: [
+      { id: 'teams', label: '분대 수', tip: '인원보다 많으면 인원 수에 맞춰 줄어듦. 2분대는 마주 보기, 3분대는 같은 거리의 삼각 배치, 4분대는 십자 배치.', choices: [{ v: 2, label: '2분대' }, { v: 3, label: '3분대' }, { v: 4, label: '4분대' }], def: 2 },
+      { id: 'fill', label: '편 짜기', tip: '번갈아: 자리 순서대로 한 명씩 다른 분대. 앞자리끼리: 앞자리부터 같은 분대(친구와 한 편).', choices: [{ v: 'alt', label: '번갈아' }, { v: 'blk', label: '앞자리끼리 한 편' }], def: 'alt' },
+      { id: 'map', label: '지도', tip: '섬 모양 · 바위 자리는 판마다 새로 만들어짐.', choices: [{ v: 'rnd', label: '무작위' }].concat(MAP_KEYS.map((k) => ({ v: k, label: MAPS[k].nm, tip: MAPS[k].sub }))), def: 'rnd' },
+      { id: 'quirk', label: '섬의 사정', tip: '판마다 하나씩 붙는 다른 점.', choices: [{ v: 'rnd', label: '무작위' }].concat(QUIRK.map((q) => ({ v: q.id, label: q.nm, tip: q.d }))).concat([{ v: 'none', label: '없음' }]), def: 'rnd' },
+      { id: 'len', label: '판 길이', tip: '섬이 가라앉는 때가 이 길이에 맞춰 옴.', choices: Object.keys(LENS).map((k) => ({ v: k, label: LENS[k].nm })), def: 'm' },
+    ],
+    setupExtra() {
+      const h = L.h, wrap = h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center', margin: '6px 0' } });
+      const draw = () => {
+        wrap.innerHTML = ''; wrap.append(h('span', { class: 'muted', style: { fontSize: '13px', margin: '0 4px 0 2px' }, text: '그래픽 품질(이 기기)' }));
+        for (const t of TIERS) wrap.append(h('button', { class: 'btn sm' + (gfxTier() === t.id ? ' primary' : ''), title: t.tip, style: { minHeight: '44px' }, text: t.nm, onclick() { store.set('gfx', t.id); draw(); } }));
+        const sv = +store.get('sens', 1); wrap.append(h('span', { class: 'muted', style: { fontSize: '13px', margin: '0 4px 0 10px' }, text: '시점 감도' }));
+        for (const [v, nm] of [[0.6, '낮게'], [1, '보통'], [1.5, '높게'], [2.2, '아주 높게']]) wrap.append(h('button', { class: 'btn sm' + (Math.abs(sv - v) < 0.01 ? ' primary' : ''), style: { minHeight: '44px' }, text: nm, onclick() { store.set('sens', v); draw(); } }));
+      }; draw(); return wrap;
+    },
+    controls: CONTROLS,
+    quick: ['놓기 손(R)에서 누른 채 허공 쪽으로 걸으면 다리가 이어 깔림', '채굴 섬에 깃발을 세우고 거점까지 이으면 결정이 들어옴 — 자기 섬에서 B로 대장간', '베기 > 밀쳐차기 > 막기 > 베기. 막기만 하는 상대는 F로 차 냄', '상대 핵의 껍질 둘과 심을 부수면 그 분대는 부활 없음 — 마지막까지 남은 분대가 승리'],
+    rules: RULES, get codex() { return codexData(); }, preview, hint, init, actor: () => null, apply() { throw new Error('realtime game: no turn actions'); }, ai: () => null, result, mount, _t: API,
+  });
+  G.BEDWAR = API;
+  if (typeof module === 'object' && module) module.exports = API;
+})();
