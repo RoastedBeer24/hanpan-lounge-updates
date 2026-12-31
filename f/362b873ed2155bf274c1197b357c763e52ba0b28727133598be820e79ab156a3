@@ -1,0 +1,267 @@
+/* 스모 범퍼카 — 도트 3D 화면 처리. window.SUMO_GFX.make(THREE, canvas, 단계)
+   낮은 해상도 HDR → 깊이 외곽선 + 틈 그늘 → 번짐 → 색 보정 → 도트 그대로 확대 (여관 주인 · 회수 하청과 같은 방식, 고정 시점에 맞춰 줄임).
+   모형은 파일이 아니라 코드로 쌓는다: Kit(상자 · 원기둥 · 다각 기둥) + 32도트 결 그림판. */
+(function () {
+  'use strict';
+  const G = typeof window !== 'undefined' ? window : globalThis;
+  const TIER = {
+    low: { cols: 420, ao: 0, bloom: 2, shadow: 512, crowd: 0.45, parts: 220 },
+    mid: { cols: 540, ao: 1, bloom: 3, shadow: 1024, crowd: 0.8, parts: 420 },
+    high: { cols: 760, ao: 1, bloom: 4, shadow: 2048, crowd: 1, parts: 600 },
+  };
+  const VS = 'varying vec2 v; void main(){ v = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }';
+  const NPL = 6, NHL = 6;
+
+  /* ---------- 결 그림판: 32×32 칸, 200 = 원래 밝기 ---------- */
+  const CELL = { plain: 0, wood: 1, metal: 2, tile: 3, mat: 4, ice: 5, sand: 6, grass: 7, rock: 8, haz: 9, felt: 10, tread: 11, brick: 12, conc: 13, grate: 14, crate: 15, rope: 16, scale: 17, mesh: 18, basalt: 19 };
+  const CN = 32, CX = 8, CY = 4;
+  function atlas(THREE) {
+    const w = CN * CX, h = CN * CY, d = new Uint8Array(w * h * 4);
+    const rnd = (x, y, s) => { let q = Math.imul(x + 31, 374761393) ^ Math.imul(y + 17, 668265263) ^ Math.imul(s + 7, 2246822519); q = Math.imul(q ^ (q >>> 13), 1274126177); return ((q ^ (q >>> 16)) >>> 0) / 4294967296; };
+    const vn = (x, y, p, s) => { const fx = x / p, fy = y / p, n = CN / p, ix = Math.floor(fx), iy = Math.floor(fy), u = fx - ix, v = fy - iy, r = (a, b) => rnd(((a % n) + n) % n, ((b % n) + n) % n, s); return (r(ix, iy) * (1 - u) + r(ix + 1, iy) * u) * (1 - v) + (r(ix, iy + 1) * (1 - u) + r(ix + 1, iy + 1) * u) * v; };
+    const F = {
+      plain: (x, y) => 196 + rnd(x >> 1, y >> 1, 1) * 8,
+      wood: (x, y) => { const p = y >> 3, e = y % 8 === 7 ? -46 : y % 8 === 0 ? 10 : 0, j = (x + p * 13) % 32 === 0 ? -40 : 0; return 186 + rnd(p, 3, 2) * 22 + vn(x, y * 4 % 32, 8, 20 + p) * 20 - 10 + e + j; },
+      metal: (x, y) => { const e = x === 0 || y === 0 ? -34 : x === 1 || y === 1 ? 16 : 0, r = ((x === 4 || x === 28) && (y === 4 || y === 28)) ? -46 : 0; return 192 + vn(x, y, 4, 3) * 16 + e + r; },
+      tile: (x, y) => { const p = x % 16, q = y % 16, e = p === 0 || q === 0 ? -48 : p === 1 || q === 1 ? 12 : 0; return 188 + rnd(x >> 4, y >> 4, 4) * 22 + rnd(x, y, 5) * 6 + e; },
+      mat: (x, y) => 188 + ((x + (y >> 1)) % 4 < 2 ? 10 : -6) + (y % 2 ? 4 : 0) + rnd(x, y, 6) * 8,
+      ice: (x, y) => { const a = Math.abs(((x * 2 + y + 9) % 32) - 16), b = Math.abs(((x - y * 2 + 74) % 32) - 16); return 190 + vn(x, y, 8, 7) * 18 + (a === 0 && y > 8 && y < 26 ? 34 : 0) + (b === 0 && x > 4 && x < 20 ? 26 : 0); },
+      sand: (x, y) => 184 + vn(x, y, 8, 8) * 20 + (rnd(x, y, 9) > 0.92 ? -26 : rnd(x, y, 10) > 0.93 ? 18 : 0),
+      grass: (x, y) => 172 + vn(x, y, 4, 11) * 30 + (rnd(x, y >> 1, 12) > 0.8 ? 22 : 0) - (rnd(x, y >> 1, 13) > 0.86 ? 30 : 0),
+      rock: (x, y) => { const q = vn(x, y, 8, 14) * 0.6 + vn(x, y, 4, 15) * 0.4; return 156 + Math.floor(q * 5) * 14 + (rnd(x, y, 16) > 0.95 ? -20 : 0); },
+      haz: (x, y) => ((x + y) % 16 < 8 ? 210 : 52),
+      felt: (x, y) => 192 + rnd(x, y, 17) * 14,
+      tread: (x, y) => (y % 8 < 5 ? 200 : 120) + (x % 16 === 0 ? -40 : 0),
+      brick: (x, y) => { const r = y >> 3, p = (x + (r % 2) * 8) % 16, e = p === 0 || y % 8 === 0 ? -56 : 0; return 182 + rnd((x + (r % 2) * 8) >> 4, r, 18) * 26 + e; },
+      conc: (x, y) => 188 + vn(x, y, 8, 19) * 16 + (rnd(x, y, 20) > 0.94 ? -18 : 0),
+      grate: (x, y) => (x % 4 === 0 || y % 8 === 0 ? 206 : 74),
+      crate: (x, y) => { const e = x < 3 || x > 28 || y < 3 || y > 28; return e ? 206 : x === 3 || y === 3 || x === 28 || y === 28 ? 120 : 178 + (y % 6 === 0 ? -34 : 0) + rnd(x >> 3, y, 21) * 10; },
+      rope: (x, y) => ((x + y * 2) % 8 < 5 ? 204 : 128),
+      scale: (x, y) => 186 + (((x + (((y >> 2) & 1) * 4)) % 8) === 0 || y % 4 === 0 ? -26 : 8),
+      mesh: (x, y) => 190 + ((x + y) % 8 === 0 || (x - y + 64) % 8 === 0 ? -50 : 8),
+      basalt: (x, y) => { const q = vn(x, y, 4, 22), a = Math.abs(((x + Math.floor(vn(x, y, 8, 23) * 14)) % 16) - 8); return 168 + q * 40 - (a === 0 ? 60 : 0); },
+    };
+    for (const k in CELL) { const c = CELL[k], ox = (c % CX) * CN, oy = ((c / CX) | 0) * CN; for (let y = 0; y < CN; y++) for (let x = 0; x < CN; x++) { const i = ((oy + y) * w + ox + x) * 4, q = Math.max(0, Math.min(255, F[k](x, y))); d[i] = d[i + 1] = d[i + 2] = q; d[i + 3] = 255; } }
+    const t = new THREE.DataTexture(d, w, h); t.magFilter = t.minFilter = THREE.NearestFilter; t.generateMipmaps = false; t.colorSpace = THREE.NoColorSpace; t.needsUpdate = true; return t;
+  }
+
+  function make(THREE, canvas, tierId) {
+    const Q = Object.assign({}, TIER[tierId] || TIER.mid);
+    const R = new THREE.WebGLRenderer({ canvas, antialias: false, alpha: false, powerPreference: 'high-performance', stencil: false });
+    R.outputColorSpace = THREE.LinearSRGBColorSpace; R.toneMapping = THREE.NoToneMapping; R.autoClear = false; R.setPixelRatio(1);
+    R.shadowMap.enabled = true; R.shadowMap.type = THREE.PCFShadowMap;
+    const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), null), qs = new THREE.Scene(), qc = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+    quad.frustumCulled = false; qs.add(quad);
+    const rt = (w, h, f, depth) => { const t = new THREE.WebGLRenderTarget(w, h, { type: THREE.HalfFloatType, minFilter: f, magFilter: f, generateMipmaps: false, depthBuffer: !!depth }); t.texture.colorSpace = THREE.NoColorSpace; if (depth) { t.depthTexture = new THREE.DepthTexture(w, h, THREE.UnsignedIntType); t.depthTexture.minFilter = t.depthTexture.magFilter = THREE.NearestFilter; } return t; };
+    let W = 0, H = 0, K = 1, A = null, B = null, blurs = [], ups = [];
+    const sm = (fs, u, defs) => new THREE.ShaderMaterial({ vertexShader: VS, fragmentShader: fs, uniforms: u, defines: defs || {}, depthTest: false, depthWrite: false });
+    const v2 = () => ({ value: new THREE.Vector2() }), T0 = () => ({ value: null });
+    const mEdge = sm(`varying vec2 v; uniform sampler2D c, d; uniform vec2 px; uniform float n, f, lineK, aoR;
+      float lin(float q){ return n * f / (f - q * (f - n)); }
+      float D(vec2 o){ return lin(texture2D(d, v + o * px).x); }
+      void main(){
+        vec4 col = texture2D(c, v); float z = D(vec2(0.0));
+        float l = D(vec2(-1.,0.)), r = D(vec2(1.,0.)), u = D(vec2(0.,1.)), b = D(vec2(0.,-1.));
+        float nearest = min(min(l, r), min(u, b)), sl = min(abs(l + r - 2.0 * z), abs(u + b - 2.0 * z));
+        float e = smoothstep(2.2, 4.0, z - nearest) * smoothstep(0.6, 1.6, max(abs(l + r - 2.0 * z), abs(u + b - 2.0 * z)));
+        float ao = 0.0;
+        #ifdef AO
+          for (int i = 0; i < 8; i++) { float a = float(i) * 0.7854 + 0.4; float k = (mod(float(i), 2.0) < 0.5 ? 1.0 : 2.0); vec2 o = floor(vec2(cos(a), sin(a)) * aoR * k + 0.5);
+            float dz = z - D(o); dz -= dot(o, vec2(r - l, u - b)) * -0.5; ao += smoothstep(0.5, 3.0, dz) * (1.0 - smoothstep(9.0, 22.0, dz)); }
+          ao /= 8.0;
+        #endif
+        vec3 x = col.rgb * (1.0 - 0.5 * ao);
+        gl_FragColor = vec4(mix(x, x * 0.2, e * lineK), 1.0);
+      }`, { c: T0(), d: T0(), px: v2(), n: { value: 1 }, f: { value: 100 }, lineK: { value: 0.72 }, aoR: { value: 3 } }, Q.ao ? { AO: 1 } : {});
+    const mDown = sm(`varying vec2 v; uniform sampler2D c; uniform vec2 px; uniform float cut;
+      vec3 s(vec2 o){ vec3 x = min(texture2D(c, v + o * px).rgb, vec3(5.0)); float m = max(x.r, max(x.g, x.b)); return x * (cut > 0.0 ? smoothstep(cut, cut + 0.9, m) : 1.0); }
+      void main(){ vec3 x = s(vec2(0.)) * 4.0 + s(vec2(-1.,-1.)) + s(vec2(1.,-1.)) + s(vec2(-1.,1.)) + s(vec2(1.,1.)); gl_FragColor = vec4(x / 8.0, 1.0); }`, { c: T0(), px: v2(), cut: { value: 0 } });
+    const mUp = sm(`varying vec2 v; uniform sampler2D c, a; uniform vec2 px;
+      vec3 s(vec2 o){ return texture2D(c, v + o * px).rgb; }
+      void main(){ vec3 x = (s(vec2(-1.,0.)) + s(vec2(1.,0.)) + s(vec2(0.,-1.)) + s(vec2(0.,1.))) * 2.0 + s(vec2(-1.,-1.)) + s(vec2(1.,-1.)) + s(vec2(-1.,1.)) + s(vec2(1.,1.)); gl_FragColor = vec4(x / 12.0 * 0.95 + texture2D(a, v).rgb, 1.0); }`, { c: T0(), a: T0(), px: v2() });
+    const mOut = sm(`varying vec2 v; uniform sampler2D c, g; uniform vec2 res; uniform float gk, ex, vig, sat, flash; uniform vec3 lift, gain;
+      vec3 aces(vec3 x){ return clamp((x * (2.35 * x + 0.03)) / (x * (2.25 * x + 0.56) + 0.13), 0.0, 1.0); }
+      float bay(vec2 p){ p = mod(floor(p), 4.0); float a = mod(p.x, 2.0) + 2.0 * mod(p.y, 2.0), x = floor(p.x * 0.5), y = floor(p.y * 0.5); float m0 = a < 0.5 ? 0.0 : a < 1.5 ? 2.0 : a < 2.5 ? 3.0 : 1.0, q = x + 2.0 * y, m1 = q < 0.5 ? 0.0 : q < 1.5 ? 2.0 : q < 2.5 ? 3.0 : 1.0; return (m0 * 4.0 + m1) / 16.0 - 0.47; }
+      void main(){
+        vec2 q = (floor(v * res) + 0.5) / res; vec3 x = texture2D(c, q).rgb + texture2D(g, v).rgb * gk;
+        x *= ex; float pk = max(x.r, max(x.g, x.b)); x *= 1.0 / (1.0 + max(0.0, pk - 0.4) * 0.6); x = aces(x);
+        float l = dot(x, vec3(0.3, 0.55, 0.15)); x = mix(vec3(l), x, sat); x = x * gain + lift * (1.0 - l) * (1.0 - l);
+        vec2 w = v - 0.5; x *= 1.0 - vig * smoothstep(0.16, 0.6, dot(w, w) * 1.5);
+        x = pow(max(x, 0.0), vec3(1.0 / 2.2)) + bay(v * res) / 255.0 * 3.0;
+        gl_FragColor = vec4(mix(x, vec3(1.0, 0.96, 0.86), flash), 1.0);
+      }`, { c: T0(), g: T0(), res: v2(), gk: { value: 0.24 }, ex: { value: 1.0 }, vig: { value: 0.5 }, sat: { value: 0.87 }, flash: { value: 0 }, lift: { value: new THREE.Color(0.008, 0.009, 0.014) }, gain: { value: new THREE.Color(1, 1, 1) } });
+    const pass = (m, to) => { quad.material = m; R.setRenderTarget(to); R.render(qs, qc); };
+
+    function size(cssW, cssH, dpr) {
+      dpr = Math.min(dpr || 1, 3); const dw = Math.max(1, Math.round(cssW * dpr)), dh = Math.max(1, Math.round(cssH * dpr));
+      K = Math.max(1, Math.round((dw > dh ? dh * 0.92 : dw) / Q.cols));
+      const w = Math.ceil(dw / K), h = Math.ceil(dh / K);
+      canvas.style.width = (w * K / dpr) + 'px'; canvas.style.height = (h * K / dpr) + 'px';
+      if (w === W && h === H) { R.setSize(w * K, h * K, false); return; }
+      W = w; H = h; R.setSize(w * K, h * K, false); drop();
+      A = rt(W, H, THREE.NearestFilter, true); B = rt(W, H, THREE.NearestFilter);
+      let bw = W, bh = H; for (let i = 0; i < Q.bloom + 1; i++) { bw = Math.max(2, bw >> 1); bh = Math.max(2, bh >> 1); blurs.push(rt(bw, bh, THREE.LinearFilter)); }
+      for (let i = 0; i < Q.bloom; i++) ups.push(rt(blurs[i].width, blurs[i].height, THREE.LinearFilter));
+    }
+    function drop() { for (const t of [A, B].concat(blurs, ups)) if (t) { if (t.depthTexture) t.depthTexture.dispose(); t.dispose(); } A = B = null; blurs = []; ups = []; }
+    function render(scene, cam) {
+      if (!A) return;
+      R.setRenderTarget(A); R.clear(true, true, false); R.render(scene, cam);
+      const U = mEdge.uniforms; U.c.value = A.texture; U.d.value = A.depthTexture; U.px.value.set(1 / W, 1 / H); U.n.value = cam.near; U.f.value = cam.far; pass(mEdge, B);
+      const D = mDown.uniforms, P = mUp.uniforms;
+      let src = B; for (let i = 0; i < blurs.length; i++) { D.cut.value = i ? 0 : 0.95; D.c.value = src.texture; D.px.value.set(1 / src.width, 1 / src.height); pass(mDown, blurs[i]); src = blurs[i]; }
+      let up = blurs[blurs.length - 1]; for (let i = Q.bloom - 1; i >= 0; i--) { P.c.value = up.texture; P.a.value = blurs[i].texture; P.px.value.set(1 / up.width, 1 / up.height); pass(mUp, ups[i]); up = ups[i]; }
+      const O = mOut.uniforms; O.c.value = B.texture; O.g.value = up.texture; O.res.value.set(W, H); pass(mOut, null);
+    }
+
+    /* ---------- 재질 ---------- */
+    const tex = atlas(THREE);
+    const LU = { atl: { value: tex }, time: { value: 0 }, cheer: { value: 0 }, dk: { value: 0 }, fogC: { value: new THREE.Color(0, 0, 0) }, fogR: { value: new THREE.Vector4(400, 900, -20, -200) },
+      pl: { value: Array.from({ length: NPL }, () => new THREE.Vector4(0, 0, 0, 1)) }, plc: { value: Array.from({ length: NPL }, () => new THREE.Color(0, 0, 0)) },
+      hl: { value: Array.from({ length: NHL }, () => new THREE.Vector4(0, -999, 0, 0)) }, cut: { value: new THREE.Vector4(1, 0, 0, 0) } };
+    /* o: {glass, side, bob: 관중 흔들림, crack: 바닥 갈라짐을 잘라냄} — 색은 꼭짓점 색 × 결 × tint */
+    const mats = [];
+    function mat(o) {
+      o = o || {};
+      const m = new THREE.MeshLambertMaterial({ vertexColors: true, side: o.side || THREE.FrontSide, transparent: !!o.glass, opacity: o.glass || 1, depthWrite: !o.glass });
+      m.userData.tint = { value: new THREE.Color(1, 1, 1) }; m.userData.add = { value: new THREE.Color(0, 0, 0) };
+      m.onBeforeCompile = (s) => {
+        Object.assign(s.uniforms, LU); s.uniforms.tint = m.userData.tint; s.uniforms.addC = m.userData.add;
+        s.vertexShader = s.vertexShader.replace('#include <common>', '#include <common>\nattribute vec4 tx; varying vec4 vTx; varying vec3 vWp; uniform float time, cheer;')
+          .replace('#include <begin_vertex>', `#include <begin_vertex>
+            #if defined(USE_INSTANCING) && defined(BOB)
+              float ph = fract(sin(dot(instanceMatrix[3].xz, vec2(12.98, 78.23))) * 43758.5) * 6.28; transformed.y += abs(sin(time * (2.0 + fract(ph) * 1.5 + cheer * 7.0) + ph)) * (0.35 + cheer * 3.6);
+            #endif`)
+          .replace('#include <project_vertex>', `#include <project_vertex>
+            vTx = tx; vec4 wpp = vec4(transformed, 1.0);
+            #ifdef USE_INSTANCING
+              wpp = instanceMatrix * wpp;
+            #endif
+            vWp = (modelMatrix * wpp).xyz;`);
+        s.fragmentShader = s.fragmentShader.replace('#include <common>', `#include <common>
+            varying vec4 vTx; varying vec3 vWp; uniform sampler2D atl; uniform vec3 tint, addC, fogC; uniform vec4 fogR, cut; uniform float dk; uniform vec4 pl[${NPL}]; uniform vec3 plc[${NPL}]; uniform vec4 hl[${NHL}];`)
+          .replace('#include <color_fragment>', `
+            #ifdef CRACK
+              if (cut.z > 0.0) { float q = -cut.y * vWp.x + cut.x * vWp.z, a = floor((cut.x * vWp.x + cut.y * vWp.z) / 3.0), j = (fract(sin(a * 91.7) * 437.5) - 0.5) * 3.0; if (abs(q + j) < cut.z) discard; }
+            #endif
+            float cell = floor(vTx.z + 0.5); vec2 tq = (floor(fract(vTx.xy) * 32.0) + 0.5) / 32.0;
+            vec3 tcol = vColor * tint * texture2D(atl, (vec2(mod(cell, 8.0), floor(cell / 8.0)) + tq) / vec2(8.0, 4.0)).r * 1.275;
+            diffuseColor.rgb *= tcol;`)
+          .replace('#include <opaque_fragment>', `
+            vec3 wn = inverseTransformDirection(normal, viewMatrix), ex = vec3(0.0);
+            outgoingLight *= 1.0 - dk;
+            for (int i = 0; i < ${NPL}; i++) { vec3 q = pl[i].xyz - vWp; float d = length(q), k = max(0.0, 1.0 - d / pl[i].w); ex += plc[i] * k * k * (0.35 + 0.65 * max(0.0, dot(wn, q / max(d, 0.01)))); }
+            #ifndef NOHL
+            if (dk > 0.01) for (int i = 0; i < ${NHL}; i++) { vec2 q = vWp.xz - hl[i].xz; float d = length(q), c = dot(q / max(d, 0.01), vec2(cos(hl[i].w), sin(hl[i].w))); float k = smoothstep(0.80, 0.93, c) * (1.0 - smoothstep(14.0, 82.0, d)) * step(4.0, d) + (1.0 - smoothstep(4.0, 20.0, d)) * 0.35; ex += vec3(1.5, 1.32, 1.0) * k * dk * step(-900.0, hl[i].y); }
+            #endif
+            outgoingLight += diffuseColor.rgb * ex;
+            outgoingLight = mix(outgoingLight, diffuseColor.rgb * 1.9, vTx.w) + addC;
+            float fg = max(smoothstep(fogR.x, fogR.y, length(vWp.xz)), smoothstep(fogR.z, fogR.w, vWp.y));
+            outgoingLight = mix(outgoingLight, fogC * (1.0 - dk * 0.8), fg);
+            #include <opaque_fragment>`);
+      };
+      m.defines = Object.assign(m.defines || {}, o.bob ? { BOB: 1 } : {}, o.crack ? { CRACK: 1 } : {});
+      m.customProgramCacheKey = () => 'smo' + (o.bob ? 'b' : '') + (o.crack ? 'c' : '') + (o.glass ? 'g' : ''); mats.push(m); return m;
+    }
+    /* 바닥에 붙는 표시(원 · 띠 · 화살표) — 빛을 받지 않는 반투명 색 */
+    const flat = (hex, a, add) => { const m = new THREE.MeshBasicMaterial({ color: new THREE.Color(hex), transparent: true, opacity: a == null ? 1 : a, depthWrite: false, side: THREE.DoubleSide, blending: add ? THREE.AdditiveBlending : THREE.NormalBlending }); mats.push(m); return m; };
+    /* 물 · 용암 · 안개 바닥: 한 장의 넓은 판 */
+    function liquid(kind) {
+      const m = new THREE.ShaderMaterial({ uniforms: { time: LU.time, dk: LU.dk, sh: { value: new THREE.Vector4(0, 0, 0, 0) }, c0: { value: new THREE.Color(0x0c3440) }, c1: { value: new THREE.Color(0x1d5f68) }, c2: { value: new THREE.Color(0xbfe8e2) }, fogC: LU.fogC, fogR: LU.fogR, pl: LU.pl, plc: LU.plc }, defines: { [kind.toUpperCase()]: 1 },
+        vertexShader: 'varying vec3 p; void main(){ vec4 w = modelMatrix * vec4(position, 1.0); p = w.xyz; gl_Position = projectionMatrix * viewMatrix * w; }',
+        fragmentShader: `varying vec3 p; uniform float time, dk; uniform vec4 sh, fogR; uniform vec3 c0, c1, c2, fogC; uniform vec4 pl[${NPL}]; uniform vec3 plc[${NPL}];
+          float h(vec2 q){ return fract(sin(dot(q, vec2(127.1, 311.7))) * 43758.5453); }
+          float n(vec2 q){ vec2 i = floor(q), f = fract(q); f = f * f * (3.0 - 2.0 * f); return mix(mix(h(i), h(i + vec2(1., 0.)), f.x), mix(h(i + vec2(0., 1.)), h(i + vec2(1.)), f.x), f.y); }
+          void main(){
+            vec2 q = floor(p.xz / 1.5) * 1.5; float t = floor(time * 12.0) / 12.0; vec3 col;
+            #ifdef WATER
+              float a = n(q / 17.0 + vec2(t * 0.22, t * 0.13)), b = n(q / 11.0 - vec2(t * 0.17, t * 0.2)), w = abs(a - b);
+              col = mix(c0, c1, smoothstep(0.25, 0.75, n(q / 60.0 + t * 0.03) * 0.6 + a * 0.4)); col = mix(col, c1 * 1.25, step(w, 0.05) * 0.5); col = mix(col, c2, step(w, 0.018) * step(0.56, n(q / 31.0 + 4.0)) * 0.34);
+              if (sh.x > 0.0) { float r = length(q) + (n(q / 9.0 + t * 0.3) - 0.5) * 7.0, k = r - sh.x; col = mix(col, c1 * 1.7, (1.0 - smoothstep(0.0, 26.0, k)) * 0.6); col = mix(col, c2 * 0.95, step(abs(k - 3.0 - 2.0 * sin(t * 1.4)), 1.8) * 0.8 + step(abs(k - 13.0 - 3.0 * sin(t * 1.1 + 1.0)), 1.0) * 0.35); }
+            #endif
+            #ifdef LAVA
+              vec2 o = vec2(n(q / 26.0 + t * 0.05), n(q / 26.0 + 7.0 - t * 0.04)) * 22.0; float a = n((q + o) / 15.0), b = n((q - o) / 9.0 + 3.0), v = abs(a - 0.5) * 1.5 + b * 0.3;
+              col = v < 0.13 ? vec3(1.9, 1.05, 0.24) : v < 0.24 ? vec3(1.35, 0.42, 0.06) : v < 0.4 ? vec3(0.62, 0.11, 0.03) : vec3(0.2, 0.045, 0.03); col *= 0.62 + 0.2 * sin(t * 0.9 + a * 6.0);
+              if (sh.x > 0.0) { float k = length(q) + (n(q / 7.0 + t * 0.2) - 0.5) * 5.0 - sh.x; col = mix(col, vec3(1.7, 0.75, 0.16), (1.0 - smoothstep(0.0, 9.0, k)) * 0.8); }
+            #endif
+            #ifdef MIST
+              float a = n(q / 46.0 + vec2(t * 0.05, 0.0)) * 0.6 + n(q / 19.0 - vec2(t * 0.07, t * 0.03)) * 0.4; col = mix(c0, c1, floor(a * 7.0) / 7.0);
+            #endif
+            #ifdef SPACE
+              float s = h(floor(p.xz / 3.0)); vec2 g = floor(p.xz / 3.0); float a = n(q / 90.0) * n(q / 37.0 + 9.0); col = mix(c0, c1, floor(a * 9.0) / 9.0);
+              float an = atan(p.z, p.x), rr = length(p.xz); col += c1 * 0.5 * smoothstep(0.55, 0.95, sin(an * 2.0 + log(rr + 1.0) * 5.0 + t * 0.5)) * smoothstep(320.0, 40.0, rr);
+              if (s > 0.985) col += vec3(0.8, 0.82, 1.0) * (0.5 + 0.5 * sin(t * 2.0 + s * 900.0));
+            #endif
+            vec3 e = vec3(0.0); for (int i = 0; i < ${NPL}; i++) { float d = length(pl[i].xyz - p), k = max(0.0, 1.0 - d / (pl[i].w * 1.3)); e += plc[i] * k * k; }
+            #if defined(WATER) || defined(MIST)
+              col *= 1.0 - dk * 0.93;
+            #endif
+            col += col * e; col = mix(col, fogC * (1.0 - dk * 0.8), smoothstep(fogR.x, fogR.y, length(p.xz)));
+            gl_FragColor = vec4(col, 1.0);
+          }` });
+      mats.push(m); return m;
+    }
+
+    /* ---------- 쌓기 도구 ---------- */
+    const C = new THREE.Color(), cc = (hex) => { C.set(hex); return [C.r, C.g, C.b]; };
+    const V = () => new THREE.Vector3(), M4 = THREE.Matrix4;
+    function Kit() {
+      const P = [], N = [], K0 = [], X = []; let m = null; const st = [], a = V(), b = V(), c = V(), n = V();
+      const k = {
+        push(x, y, z, ry, rx, rz, s) { st.push(m); const q = new M4().compose(new THREE.Vector3(x || 0, y || 0, z || 0), new THREE.Quaternion().setFromEuler(new THREE.Euler(rx || 0, ry || 0, rz || 0, 'YXZ')), new THREE.Vector3(s || 1, s || 1, s || 1)); m = m ? m.clone().multiply(q) : q; return k; },
+        pop() { m = st.pop(); return k; },
+        /* 볼록 다각형 한 면(바깥에서 볼 때 반시계). uv는 면 방향으로 펼침 */
+        face(pts, col, o) {
+          o = o || {}; const q = pts.map((p) => { const w = new THREE.Vector3(p[0], p[1], p[2]); return m ? w.applyMatrix4(m) : w; });
+          a.subVectors(q[1], q[0]); b.subVectors(q[2], q[0]); n.crossVectors(a, b); if (n.lengthSq() < 1e-9 && q[3]) { b.subVectors(q[3], q[0]); n.crossVectors(a, b); } n.normalize();
+          const rgb = cc(col), cell = CELL[o.t || 'plain'], S = (o.s || 24), ax = Math.abs(n.x), ay = Math.abs(n.y), az = Math.abs(n.z), em = o.em || 0;
+          const uv = (p, i) => { const L = pts[i], sx = o.uv ? 0 : 0; void sx; return ay >= ax && ay >= az ? [p.x / S, p.z / S] : ax > az ? [p.z / S, -p.y / S] : [p.x / S, -p.y / S, L]; };
+          const N3 = o.nrm || null;
+          for (let i = 1; i < q.length - 1; i++) for (const j of [0, i, i + 1]) { const p = q[j], u = uv(p, j); P.push(p.x, p.y, p.z); if (N3) { c.set(N3[j][0], N3[j][1], N3[j][2]); N.push(c.x, c.y, c.z); } else N.push(n.x, n.y, n.z); const s = o.sh ? o.sh[j] : 1; K0.push(rgb[0] * s, rgb[1] * s, rgb[2] * s); X.push(u[0], u[1], cell, em); }
+          return k;
+        },
+        /* 상자: 가운데 (x, z), 바닥 y. o.tp 윗면 색 · o.b 모서리 깎기 */
+        box(x, y, z, w, h, d, col, o) {
+          o = o || {}; const X0 = x - w / 2, X1 = x + w / 2, Z0 = z - d / 2, Z1 = z + d / 2, Y1 = y + h, e = Math.min(o.b || 0, w / 2, d / 2, h), tp = o.tp || col, to = o.tt ? Object.assign({}, o, { t: o.tt }) : o, Y = Y1 - e;
+          const t = [[X0 + e, Y1, Z1 - e], [X1 - e, Y1, Z1 - e], [X1 - e, Y1, Z0 + e], [X0 + e, Y1, Z0 + e]], u = [[X0, Y, Z1], [X1, Y, Z1], [X1, Y, Z0], [X0, Y, Z0]], g = [[X0, y, Z1], [X1, y, Z1], [X1, y, Z0], [X0, y, Z0]];
+          k.face(t, tp, to); for (let i = 0; i < 4; i++) { const j = (i + 1) % 4; if (Y > y) k.face([g[i], g[j], u[j], u[i]], col, o); if (e) k.face([u[i], u[j], t[j], t[i]], tp, o); } if (o.bot) k.face([g[3], g[2], g[1], g[0]], col, o); return k;
+        },
+        /* 세로 원기둥(밑 r0 → 위 r1), n각 */
+        cyl(x, y, z, r0, r1, h, n2, col, o) {
+          o = o || {}; const A0 = o.a || 0, q = (r, yy) => Array.from({ length: n2 }, (_, i) => { const an = A0 - i / n2 * Math.PI * 2; return [x + Math.cos(an) * r, yy, z + Math.sin(an) * r]; }), g = q(r0, y), t = q(r1, y + h);
+          for (let i = 0; i < n2; i++) { const j = (i + 1) % n2; const cl = o.c2 && i % 2 ? o.c2 : col; if (r1 < 0.01) k.face([g[i], g[j], t[i]], cl, o); else if (r0 < 0.01) k.face([g[i], t[j], t[i]], cl, o); else k.face([g[i], g[j], t[j], t[i]], cl, o); }
+          if (r1 > 0.01 && !o.open) k.face(t, o.tp || col, o.tt ? Object.assign({}, o, { t: o.tt }) : o); if (o.bot) k.face(g.reverse(), col, o); return k;
+        },
+        /* 회전체: prof = [[r, y], …] 아래 → 위 */
+        lathe(x, z, prof, n2, col, o) { for (let i = 0; i < prof.length - 1; i++) { const p = prof[i], q = prof[i + 1], cl = Array.isArray(col) ? col[i % col.length] : col; ring2(x, z, p, q, n2, cl, o || {}); } return k; },
+        ball(x, y, z, r, col, o) { const nn = (o && o.n) || 8, pr = []; for (let i = 0; i <= 5; i++) { const an = -Math.PI / 2 + i / 5 * Math.PI; pr.push([Math.max(0, Math.cos(an) * r), y + Math.sin(an) * r * ((o && o.sy) || 1)]); } return k.lathe(x, z, pr, nn, col, o); },
+        /* 다각형 판(평면도 [x, z]) — 윗면 + 옆면. holes 가능 */
+        slab(poly, y0, y1, top, side, o) {
+          o = o || {}; const v = poly.map((p) => new THREE.Vector2(p[0], p[1])), hs = (o.holes || []).map((h) => h.map((p) => new THREE.Vector2(p[0], p[1])));
+          if (THREE.ShapeUtils.area(v) < 0) v.reverse(); hs.forEach((h) => { if (THREE.ShapeUtils.area(h) > 0) h.reverse(); });
+          const all = v.concat(...hs), yh = o.yf || (() => y1);
+          for (const f of THREE.ShapeUtils.triangulateShape(v, hs)) k.face([f[0], f[2], f[1]].map((i) => [all[i].x, yh(all[i].x, all[i].y), all[i].y]), top, { t: o.t, s: o.s, em: o.em });
+          if (y1 > y0) for (const L of [v].concat(hs)) for (let i = 0; i < L.length; i++) { const p = L[i], q = L[(i + 1) % L.length]; k.face([[q.x, y0, q.y], [p.x, y0, p.y], [p.x, yh(p.x, p.y), p.y], [q.x, yh(q.x, q.y), q.y]], side, { t: o.st || o.t, s: o.s, sh: [0.45, 0.45, 1, 1] }); }
+          return k;
+        },
+        n: () => P.length / 3,
+        geo() { const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(P, 3)); g.setAttribute('normal', new THREE.Float32BufferAttribute(N, 3)); g.setAttribute('color', new THREE.Float32BufferAttribute(K0, 3)); g.setAttribute('tx', new THREE.Float32BufferAttribute(X, 4)); g.computeBoundingSphere(); return g; },
+        mesh(ma, o) { const s = new THREE.Mesh(k.geo(), ma || api.base); s.castShadow = !(o && o.cast === false); s.receiveShadow = !(o && o.recv === false); return s; },
+        inst(num, ma, o) { const s = new THREE.InstancedMesh(k.geo(), ma || api.base, Math.max(1, num)); s.frustumCulled = false; s.castShadow = !(o && o.cast === false); s.receiveShadow = !(o && o.recv === false); return s; },
+      };
+      function ring2(x, z, p, q, n2, col, o) {
+        const A0 = o.a || 0, at = (r, yy, i) => { const an = A0 - i / n2 * Math.PI * 2; return [x + Math.cos(an) * r, yy, z + Math.sin(an) * r]; };
+        for (let i = 0; i < n2; i++) { const g0 = at(p[0], p[1], i), g1 = at(p[0], p[1], i + 1), t0 = at(q[0], q[1], i), t1 = at(q[0], q[1], i + 1), cl = o.c2 && i % 2 ? o.c2 : col; if (p[0] < 0.01 && q[0] < 0.01) continue; if (q[0] < 0.01) k.face([g0, g1, t0], cl, o); else if (p[0] < 0.01) k.face([g0, t1, t0], cl, o); else k.face([g0, g1, t1, t0], cl, o); }
+      }
+      return k;
+    }
+    const api = {
+      THREE, R, Q, CELL, LU, Kit, mat, flat, liquid, size, render, out: mOut.uniforms, edge: mEdge.uniforms, NPL, NHL,
+      get W() { return W; }, get H() { return H; }, get K() { return K; },
+      mark: () => mats.length, trim(n) { mats.splice(n).forEach((m) => m.dispose()); },
+      dispose() { drop(); mats.forEach((m) => m.dispose()); tex.dispose(); quad.geometry.dispose(); R.dispose(); try { R.forceContextLoss(); } catch (e) {} },
+    };
+    api.base = mat(); return api;
+  }
+  G.SUMO_GFX = { make, TIER, CELL };
+})();
