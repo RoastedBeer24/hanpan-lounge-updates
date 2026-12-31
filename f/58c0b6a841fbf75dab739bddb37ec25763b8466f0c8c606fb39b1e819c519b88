@@ -1,0 +1,180 @@
+/* 폐건물 회수 하청 — 시설마다 다른 규칙(기밀문 · 증기 · 추위 · 물 · 호출등 · 무너짐) · 새 장비 · 기이한 물건 · 대물 (순수 로직)
+   sim · mobs의 함수는 부를 때 D.에서 찾는다. */
+(function () {
+  'use strict';
+  const G = typeof window !== 'undefined' ? window : globalThis, D = G.SALVAGE;
+  const { BIG, C, CONTRACT, FH, SCRAP, TOOLS, WEIRD, YARD, angDiff, clamp, los, pick, prng, r1, roomAt, shuffle } = D;
+  const NRM = [[0, 1], [1, 0], [0, -1], [-1, 0]];
+  const perOf = (st) => (CONTRACT[st.opts.contract] || CONTRACT.c3)[1];
+  const isLast = (st) => st.opts.contract !== 'trial' && st.sh >= perOf(st) - 1;   // 할당의 마지막 교대 = 대물이 있음
+  const near2 = (c, o, d) => o && c.f === o.f && Math.hypot(o.x - c.x, o.z - c.z) < d;
+  const carries = (W, c, k) => { for (const id of c.inv) if (id >= 0 && W.items[id] && !W.items[id].gone && W.items[id].k === k) return W.items[id]; const h = c.hold >= 0 ? W.items[c.hold] : null; return h && h.k === k ? h : null; };
+
+  /* ======================= 준비(양쪽 화면 같은 순서) ======================= */
+  function siteInit(W, st) {
+    const F = W.F, R = W.oR, L = (k, x, z, f, o) => { const it = D.addScrap(W, k, x, z, f, 1, o); it.mv = 0; return it; };
+    W.sR = prng(st.fac.seed ^ 0x71d3); W.upg = st.upg || {}; W.flares = []; W.lures = []; W.lampD = []; W.trail = {}; W.rub = [];
+    W.sc = F.valves && F.valves.length ? F.valves[0].i : 0;                     // 지금 잠긴 증기 배관(나머지 둘이 샘)
+    W.water = 0; W.pumpOn = 0; W.call = { on: -1, t: 0, cd: 0, next: 35 + R() * 25 }; W.qk = { a: 0, cd: 20, p: null };
+    for (const c of W.chars) c.tmp = 1;
+    const far = F.rooms.filter((r) => r.k === 'room' && r.dist >= 3 && !r.lock), lvl = W.lvl || 0;
+    // 기이한 물건: 두 번째 교대부터 가끔
+    const nW = (lvl >= 1 && R() < 0.4 ? 1 : 0) + (lvl >= 4 && R() < 0.45 ? 1 : 0), WL = shuffle(R, WEIRD.slice());
+    for (let i = 0; i < nW && far.length; i++) { const r = pick(R, far), p = D.floorSpot(W, r); L(WL[i], p[0], p[1], r.f); }
+    // 수집꾼 둥지: 이미 모아 둔 고철
+    if (F.den) { const S = ['gauge', 'lens', 'gold', 'camera', 'clock', 'plat', 'tubes', 'phone']; shuffle(R, S); for (let i = 0; i < 3; i++) { const a = i * 2.1 + R() * 0.6, o = { x: F.den.x + Math.sin(a) * 1.95, z: F.den.z + Math.cos(a) * 1.95, y: -F.den.f * FH, f: F.den.f }; D.collide(W, o, 0.3); L(S[i], r1(o.x * 10) / 10, r1(o.z * 10) / 10, F.den.f); } }
+    // 폐광: 버려진 손수레 하나
+    if (st.fac.site === 'mine') { const r = F.rooms.find((q) => q.m === 'tramr' && !q.lock) || F.rooms.find((q) => q.k === 'room' && !q.lock && q.f === 0) || F.rooms[0], pc = [0, 1, 2, 3, 4, 5, 6, 7].map(() => D.floorSpot(W, r)), p = pc.find((q) => !W.items.some((o) => o.f === r.f && Math.hypot(o.x - q[0], o.z - q[1]) < 1.35)) || pc[0]; W.items.push({ i: W.items.length, k: 'cart', v: 0, x: p[0], z: p[1], y: -r.f * FH, f: r.f, by: -1, h2: -1, gone: 0, ch: 0, yaw: 0, in: -1 }); }
+    // 대물
+    W.big = null; if (F.big && isLast(st) && D.path(W, 0, F.big.x, F.big.z, 0, F.truck.x, F.truck.bed[3] + 2, 'bot', 20000)) { const v = Math.round((st.quota || 300) * 0.34 / 5) * 5, it = L(BIG[st.fac.site] || 'bcore', F.big.x, F.big.z, 0, { yaw: 0 }); it.v0 = it.v = v; it.known = 1; W.big = { it: it.i, bolt: 4, by: [], tr: [], x: it.x, z: it.z, yaw: 0, win: 0 }; }
+    // 연구 단지: 잠긴 방의 잠든 것
+    if (st.fac.site === 'lab') for (const r of F.rooms) if (r.lock && R() < 0.35) { const p = D.floorSpot(W, r), e = D.spawnEnt(W, R() < 0.5 ? 'shade' : 'ear', p[0], p[1], r.f); e.slp = 1; e.home = r.id; }
+    if (D.mobsInit) D.mobsInit(W, st);
+  }
+
+  /* ======================= 매 걸음(호스트) ======================= */
+  const zoneOnAt = (W, x, z, f) => { const q = D.zoneAt(W, x, z, f); return !!(q && W.zoneOn[q - 1]); };
+  const doorPw = (W, d) => { const F = W.F; return [F.cell[d.f][d.a], F.cell[d.f][d.b]].some((i) => F.rooms[i] && F.rooms[i].zone && W.zoneOn[F.rooms[i].zone - 1]); };
+  const leakOn = (W, l) => l.line !== W.sc, depth = (W, c) => (c.f === 1 || c.y < -1 ? Math.max(0, W.water - (c.y + FH)) : 0);
+  const warm = (W, c) => { if (c.safe || D.inTruck(W.F, c.x, c.z, c.f)) return 0.08; for (const h of W.F.heaters || []) if (h.f === c.f && W.zoneOn[h.zone - 1] && Math.hypot(h.x - c.x, h.z - c.z) < 3.4) return 0.13; return 0; };
+  function siteTick(W, dt) {
+    const F = W.F, R = W.sR, site = F.site, T = W.t;
+    // 기밀문: 전력이 든 구역에서 저절로
+    if (D.SITES[site].auto) for (const d of W.doors) { if (!d.auto || d.lock || d.broken || d.wg || !doorPw(W, d)) continue; let n = 0; for (const c of W.chars) if (c.alive && c.f === d.f && Math.hypot(c.x - d.x, c.z - d.z) < 1.9) n = 1; if (!n) for (const e of W.ents) if (e.alive && e.f === d.f && !e.slp && e.k !== 'hang' && e.k !== 'glass' && Math.hypot(e.x - d.x, e.z - d.z) < 1.5) n = 1; if (!n && W.big && d.f === 0 && Math.hypot(W.big.x - d.x, W.big.z - d.z) < 1.9) n = 1; if (n) d.nt = T + 1.4; const o = n || (d.nt || 0) > T ? 1 : 0; if (o !== d.open && (d.at || 0) < T) { d.open = o; d.at = T + 0.45; D.evt(W, { k: 'door', d: d.id, o, au: 1 }); D.addNoise(W, d.x, d.z, d.f, 4, -1); } }
+    // 증기
+    if (F.leaks) for (const l of F.leaks) if (leakOn(W, l)) for (const c of W.chars) if (c.alive && c.f === l.f && Math.abs(c.x - l.x) < l.hx + 0.15 && Math.abs(c.z - l.z) < l.hz + 0.15 && (c.stT || 0) < T) { c.stT = T + 0.8; const k = D.hasTool(W, c, 'coat') ? 0.5 : 1; D.hurt(W, c, Math.round(9 * k), 'steam'); for (const id of c.inv) if (id >= 0) D.jolt(W, W.items[id], 0.03 * k, c.x, c.z, c.y + 0.9, c.f); }
+    // 추위
+    if (F.heaters) for (const c of W.chars) if (c.alive) { const w = warm(W, c), ind = D.indoor(F, c.x, c.z, c.f); c.tmp = clamp(c.tmp + dt * (w || (ind ? -1 / 190 : -1 / 420) * (D.hasTool(W, c, 'coat') ? 0.5 : 1) * (W.wx === 'snow' ? 1.25 : W.wx === 'heat' ? 0.7 : 1)), 0, 1); }
+    // 물: 차오르고, 펌프가 돌면 빠짐
+    if (site === 'water') {
+      const P = F.pump, run = P && W.pumpOn && W.zoneOn[P.zone - 1]; if (P && W.pumpOn && !run) { W.pumpOn = 0; D.evt(W, { k: 'pump', o: 0, s: -1 }); }
+      if (T > W.T * 0.08) W.water = clamp(W.water + dt * (run ? -0.013 : 1.2 / (W.T * 0.8) * (W.wx === 'rain' ? 1.25 : 1)), 0, 1.2);
+      if (run) { W.pnT = (W.pnT || 0) - dt; if (W.pnT <= 0) { W.pnT = 1.6; D.addNoise(W, P.x, P.z, 1, 17, -1); } }
+    }
+    // 호출등: 켜진 방으로 몰림
+    if (F.calls && F.calls.length) {
+      const K = W.call; if (K.on < 0) { K.next -= dt; if (K.next <= 0) ring(W, Math.floor(R() * F.calls.length), -1); }
+      else { const q = F.calls[K.on]; K.t -= dt; K.nt = (K.nt || 0) - dt; if (K.nt <= 0) { K.nt = 1.5; D.addNoise(W, q.x + q.nx * 0.6, q.z + q.nz * 0.6, q.f, 21, -1); for (const e of W.ents) if (e.alive && !e.slp && e.f === q.f && e.st === 0 && e.tgt < 0 && ['shade', 'echo', 'lost', 'glass'].includes(e.k)) { e.wt = [q.x + q.nx * 1.4, q.z + q.nz * 1.4]; e.t = 8; } } if (K.t <= 0) { K.on = -1; K.next = 45 + R() * 35; } }
+    }
+    // 무너짐
+    if (site === 'mine') { const Q = W.qk; Q.a = Math.max(0, Q.a - dt * 0.2); Q.cd -= dt; if (Q.p) { Q.p.t -= dt; if (Q.p.t <= 0) collapse(W); } }
+    // 신호탄 · 소리 미끼
+    for (const q of W.flares) { q.t -= dt; for (const e of W.ents) if (e.alive && e.f === q.f && (e.k === 'shade' || e.k === 'glass') && e.st !== 3 && Math.hypot(e.x - q.x, e.z - q.z) < 5.5) { e.st = 3; e.t = 7; e.tgt = -1; e.flee = null; } } W.flares = W.flares.filter((q) => q.t > 0);
+    for (const q of W.lures) { q.t -= dt; if (q.t < 25) { q.n = (q.n || 0) - dt; if (q.n <= 0) { q.n = 1.2; D.addNoise(W, q.x, q.z, q.f, 23, -1); } } } W.lures = W.lures.filter((q) => q.t > 0);
+    // 조명탑: 정문 둘레
+    if (W.upg.tower) for (const e of W.ents) if (e.alive && e.k === 'shade' && e.f === 0 && e.st !== 3 && Math.hypot(e.x - F.mainDoor.x, e.z - F.mainDoor.z) < 10) { e.st = 3; e.t = 6; e.tgt = -1; e.flee = null; }
+    for (const c of W.chars) if (c.alive) weirdTick(W, c, dt);
+    dollTick(W, dt); bigTick(W, dt);
+    // 지나온 길(뒤밟는 것이 씀)
+    for (const c of W.chars) if (c.alive && D.indoor(F, c.x, c.z, c.f)) { const L = W.trail[c.s] || (W.trail[c.s] = []), q = L[L.length - 1]; if (!q || q[2] !== c.f || Math.hypot(q[0] - c.x, q[1] - c.z) > 0.9) { L.push([c.x, c.z, c.f, T]); if (L.length > 260) L.splice(0, 60); } }
+  }
+  function ring(W, i, s) { const K = W.call; K.on = i; K.t = 24; K.nt = 0; const q = W.F.calls[i]; D.evt(W, { k: 'call', i, s, x: q.x, z: q.z, f: q.f }); }
+  // 큰 소리가 쌓이면 가까운 통로 천장이 무너짐
+  function quakeNoise(W, x, z, f, r) {
+    if (W.F.site !== 'mine' || r < 9 || !W.qk || !D.indoor(W.F, x, z, f)) return; const Q = W.qk; Q.a += r / 10; if (Q.a < 7.5 || Q.cd > 0 || Q.p || W.t < 20) return;
+    const F = W.F; let b = null, bd = 11; for (const rm of F.rooms) if (rm.k === 'cor' && rm.f === f && rm.m !== 'entry') for (const ci of rm.cells) { const cx = (ci % F.GW) * C + 2, cz = ((ci / F.GW) | 0) * C + 2, d = Math.hypot(cx - x, cz - z); if (d < bd && !W.rub.some((q) => q[2] === f && Math.hypot(q[0] - cx, q[1] - cz) < 2)) { bd = d; b = [cx, cz]; } }
+    if (!b) { Q.a = 4; return; } Q.p = { x: b[0], z: b[1], f, t: 2.6 }; Q.a = 0; Q.cd = 26 + W.sR() * 14; D.evt(W, { k: 'quake', o: 1, x: b[0], z: b[1], f });
+  }
+  function collapse(W) {
+    const p = W.qk.p; W.qk.p = null; W.rub.push([p.x, p.z, p.f]); D.evt(W, { k: 'quake', o: 2, x: p.x, z: p.z, f: p.f }); D.addNoise(W, p.x, p.z, p.f, 20, -1);
+    for (const c of W.chars) if (c.alive && c.f === p.f) { const d = Math.hypot(c.x - p.x, c.z - p.z); if (d < 2.3) { D.hurt(W, c, d < 1.4 ? 60 : 35, 'rock'); if (c.alive) for (const id of c.inv.concat([c.hold])) if (id >= 0) D.jolt(W, W.items[id], 0.12, c.x, c.z, c.y + 0.9, c.f); } }
+    for (const e of W.ents) if (e.alive && e.f === p.f && e.k !== 'hang' && Math.hypot(e.x - p.x, e.z - p.z) < 2.3) e.stun = Math.max(e.stun, 6);
+  }
+
+  /* ----- 기이한 물건 ----- */
+  function weirdTick(W, c, dt) {
+    const R = W.sR;
+    for (const id of c.inv) {
+      if (id < 0) continue; const it = W.items[id]; if (!it || !WEIRD.includes(it.k)) continue; it.wt = (it.wt == null ? 8 + R() * 8 : it.wt) - dt;
+      switch (it.k) {
+        case 'wphone': if (it.wt <= 0) { it.wt = 15 + R() * 14; D.addNoise(W, c.x, c.z, c.f, 20, -1); D.evt(W, { k: 'snd', snd: 'ring', x: r1(c.x), z: r1(c.z), f: c.f }); } break;
+        case 'wjar': if (c.light) { const l = D.lightItem(W, c); if (l) l.ch = Math.max(0, l.ch - dt); } break;
+        case 'wweight': it.ch = Math.min(34, (it.ch || 0) + dt * 0.16); break;
+        case 'wradio': if (it.wt <= 0) { it.wt = 18 + R() * 16; const o = { k: 'chat', s: Math.floor(R() * W.chars.length), p: pick(R, [1, 2, 3, 4, 5]), ch: 0, x: r1(c.x), z: r1(c.z), f: c.f, m: 1 }; D.evt(W, o); D.addNoise(W, c.x, c.z, c.f, 9, -1); D.botHear(W, o); } break;
+        case 'wheart': if (it.wt <= 0) { it.wt = 1.2; D.addNoise(W, c.x, c.z, c.f, 4.5, -1); } break;
+        case 'wclock': W.t += dt * 0.25 / W.chars.filter((o) => o.alive && carries(W, o, 'wclock')).length; break;
+        case 'wtooth': if (it.wt <= 0) { it.wt = 11 + R() * 6; D.hurt(W, c, 4, 'tooth'); } break;
+      }
+    }
+  }
+  function dollTick(W, dt) {   // 보지 않으면 자리가 바뀜
+    for (const it of W.items) {
+      if (!it || it.gone) continue; if (it.k === 'wweight' && it.by < 0 && it.ch) { it.ch = 0; it.mv = 1; } if (it.k !== 'wdoll' || it.by >= 0 || it.in >= 0 || it.lf || D.inTruck(W.F, it.x, it.z, it.f)) continue;
+      const seen = W.chars.some((c) => c.alive && c.f === it.f && Math.hypot(c.x - it.x, c.z - it.z) < 14 && D.inView(c, it.x, it.z, 0.9) && los(W, it.f, c.x, c.z, it.x, it.z)); if (seen) { it.wt = 5; continue; }
+      it.wt = (it.wt == null ? 20 : it.wt) - dt; if (it.wt > 0) continue; it.wt = 9 + W.sR() * 9; const L = W.F.rooms.filter((r) => r.f === it.f && !r.lock && r.m !== 'stair' && r.m !== 'entry' && Math.hypot((r.x0 + r.w / 2) * C - it.x, (r.z0 + r.h / 2) * C - it.z) < 13); if (!L.length) continue; const p = D.floorSpot(W, pick(W.sR, L)); it.x = p[0]; it.z = p[1]; it.y = -it.f * FH; it.yaw = W.sR() * 6.28; it.mv = 1;
+    }
+  }
+
+  /* ----- 대물: 볼트 넷 → 끌기 → 짐칸 ----- */
+  const bigItem = (W) => (W.big ? W.items[W.big.it] : null);
+  const towN = (W) => (W.big ? W.big.by.length : 0);
+  const towK = (W) => [0, 0.26, 0.46, 0.56, 0.62][Math.min(4, towN(W))] * (W.upg && W.upg.winch ? 1.2 : 1);
+  function bigTick(W, dt) {
+    const B = W.big, it = bigItem(W); if (!B || !it || it.gone) return; const T = W.F.truck, R0 = 2.5;
+    for (const c of W.chars) if (c.boltT > 0) { if (!c.alive || !near2(c, { x: B.x, z: B.z, f: 0 }, 2.7) || Math.hypot(c.vx, c.vz) > 1.2 || B.bolt <= 0) { c.boltT = 0; continue; } c.boltT -= dt; if (Math.floor(c.boltT / 0.6) !== Math.floor((c.boltT + dt) / 0.6)) D.addNoise(W, B.x, B.z, 0, 8, c.s); if (c.boltT <= 0) { c.boltT = 0; B.bolt--; D.addNoise(W, B.x, B.z, 0, 14, c.s); D.evt(W, { k: 'bolt', n: B.bolt, s: c.s, x: B.x, z: B.z }); } }
+    B.by = B.by.filter((s) => { const c = W.chars[s]; return c && c.alive && c.f === 0 && c.grab < 0 && Math.hypot(c.x - B.x, c.z - B.z) < 5.2; });
+    for (const c of W.chars) c.tow = B.by.includes(c.s) ? 1 : 0;
+    const ox = B.x, oz = B.z;
+    if (B.win) { const tx = T.x, tz = T.bed[3] + 1.1, dx = tx - B.x, dz = tz - B.z, d = Math.hypot(dx, dz), s = Math.min(d, dt * 2.2); if (d > 0.05) { B.x += dx / d * s; B.z += dz / d * s; } B.yaw += angDiff(Math.atan2(-dz, dx), B.yaw) * Math.min(1, dt * 4); }
+    else if (B.by.length) {
+      const c = W.chars[B.by[0]], L = B.tr; if (B.lead !== c.s) { B.lead = c.s; L.length = 0; L.push([B.x, B.z]); } const q = L[L.length - 1]; if (Math.hypot(q[0] - c.x, q[1] - c.z) > 0.12) L.push([c.x, c.z]);
+      let len = Math.hypot(L[0][0] - B.x, L[0][1] - B.z); for (let i = 1; i < L.length; i++) len += Math.hypot(L[i][0] - L[i - 1][0], L[i][1] - L[i - 1][1]);
+      let go = Math.min(len - R0, dt * 3.4); while (go > 1e-4 && L.length) { const p = L[0], d = Math.hypot(p[0] - B.x, p[1] - B.z); if (d <= go) { B.x = p[0]; B.z = p[1]; go -= d; L.shift(); } else { B.x += (p[0] - B.x) / d * go; B.z += (p[1] - B.z) / d * go; go = 0; } }
+      const mv = Math.hypot(B.x - ox, B.z - oz); if (mv > 1e-3) { const a = Math.atan2(-(B.z - oz), B.x - ox), a2 = Math.abs(angDiff(a, B.yaw)) > Math.PI / 2 ? a + Math.PI : a; B.yaw += angDiff(a2, B.yaw) * Math.min(1, dt * 4); B.nz = (B.nz || 0) + mv; if (B.nz > 1.5) { B.nz = 0; D.addNoise(W, B.x, B.z, 0, 12, -1); D.evt(W, { k: 'snd', snd: 'drag', x: r1(B.x), z: r1(B.z), f: 0 }); } }
+      if (W.upg.winch && !D.indoor(W.F, B.x, B.z, 0) && B.z < YARD * C - 0.6) { B.win = 1; B.by = []; D.evt(W, { k: 'winch', x: r1(B.x), z: r1(B.z) }); }
+    }
+    if (B.x !== ox || B.z !== oz) { it.x = r1(B.x * 100) / 100; it.z = r1(B.z * 100) / 100; it.yaw = B.yaw; it.mv = 1; }
+    if (Math.hypot(B.x - T.x, B.z - T.bed[3] - 1.1) < 1.6 || (Math.abs(B.x - T.x) < 1.6 && B.z < T.bed[3] + 2.4)) { const c = W.chars[B.by[0]] || W.chars.find((o) => o.alive) || W.chars[0]; D.loadItem(W, c, it); B.by = []; for (const o of W.chars) o.tow = 0; D.evt(W, { k: 'bigin', it: it.k, v: it.v }); }
+  }
+
+  /* ======================= 행동(호스트) ======================= */
+  const used = (W, c, it) => { it.mv = 1; if (--it.ch <= 0 && it.k !== 'cam') { it.gone = 1; it.by = -1; for (let i = 0; i < 4; i++) if (c.inv[i] === it.i) c.inv[i] = -1; } };
+  function siteAct(W, c, rq) {
+    const F = W.F, s = c.s, T = W.t;
+    switch (rq[0]) {
+      case 'valve': { const V = (F.valves || []).find((q) => q.i === rq[1]); if (!near2(c, V, 2.5) || (c.vcd || 0) > T) return true; c.vcd = T + 1; if (W.sc === V.i) return true; W.sc = V.i; D.addNoise(W, V.x, V.z, V.f, 12, s); D.evt(W, { k: 'valve', i: V.i, s }); return true; }
+      case 'pump': { const P = F.pump; if (!near2(c, P, 2.7) || (c.vcd || 0) > T) return true; c.vcd = T + 0.8; if (!W.pumpOn && !W.zoneOn[P.zone - 1]) { D.evt(W, { k: 'nopw', s }); return true; } W.pumpOn = W.pumpOn ? 0 : 1; D.evt(W, { k: 'pump', o: W.pumpOn, s }); D.addNoise(W, P.x, P.z, 1, 14, s); return true; }
+      case 'call': { const q = (F.calls || [])[rq[1]]; if (!near2(c, q, 2.3)) return true; if (W.call.cd > T) { D.evt(W, { k: 'nocall', s, t: Math.ceil(W.call.cd - T) }); return true; } let b = -1, bd = 7; F.calls.forEach((o, i) => { const d = Math.hypot(o.x - q.x, o.z - q.z); if (o !== q && o.f === q.f && d > bd) { bd = d; b = i; } }); if (b < 0) return true; W.call.cd = T + 30; ring(W, b, s); return true; }
+      case 'bolt': { const B = W.big; if (!B || B.bolt <= 0 || c.hold >= 0 || c.boltT > 0 || !near2(c, { x: B.x, z: B.z, f: 0 }, 2.7)) return true; c.boltT = 2.4; D.evt(W, { k: 'boltin', s }); return true; }
+      case 'tow': { const B = W.big; if (!B || B.bolt > 0 || B.win) return true; const i = B.by.indexOf(s); if (i >= 0) B.by.splice(i, 1); else if (c.hold < 0 && c.help < 0 && B.by.length < 4 && near2(c, { x: B.x, z: B.z, f: 0 }, 3.2)) B.by.push(s); else return true; c.tow = i >= 0 ? 0 : 1; D.evt(W, { k: 'tow', s, o: c.tow }); return true; }
+      case 'hoist': {   // 밧줄이 걸린 구멍 밑에서 위로
+        const h = W.holes[rq[1]]; if (!h || !h.rope || c.f !== 1 || Math.hypot(h.x - c.x, h.z - c.z) > 2.2) return true; const it = c.hold >= 0 ? W.items[c.hold] : D.selItem(W, c); if (!it || !SCRAP[it.k] || it.k === 'cart') return true; const NV = F.nav; let p = null;
+        for (let k = 0; k < 8 && !p; k++) { const a = k * Math.PI / 4 + h.id, x = h.x + Math.sin(a) * 1.7, z = h.z + Math.cos(a) * 1.7; if (NV.walk[0][Math.floor(x) + Math.floor(z) * NV.NW] && !W.items.some((q) => q && !q.gone && q.by < 0 && q.f === 0 && Math.hypot(q.x - x, q.z - z) < 0.5)) p = [x, z]; } if (!p) return true;
+        for (let i = 0; i < 4; i++) if (c.inv[i] === it.i) c.inv[i] = -1; if (c.hold === it.i) c.hold = -1; if (it.h2 >= 0) { const q = W.chars[it.h2]; if (q) q.help = -1; it.h2 = -1; } it.by = -1; it.mv = 1; it.f = 0; it.y = 0; it.x = r1(p[0] * 10) / 10; it.z = r1(p[1] * 10) / 10; D.addNoise(W, h.x, h.z, 1, 7, s); D.evt(W, { k: 'hoist', s, x: it.x, z: it.z, it: it.k }); return true;
+      }
+      case 'use': {
+        const it = D.selItem(W, c); if (!it || c.hold >= 0) return false; const yaw = typeof rq[1] === 'number' ? rq[1] : c.yaw, fr = (x, z, a) => Math.abs(angDiff(Math.atan2(x - c.x, z - c.z), yaw)) < a;
+        if (!['cam', 'flare', 'foam', 'cell', 'lure', 'med', 'wedge', 'rope'].includes(it.k)) return false; if ((c.cd || 0) > T) return true;
+        const say = (t) => D.evt(W, { k: 'say', s, t });
+        if (it.k === 'cam') { if (it.ch <= 0) { say(1); return true; } it.ch--; it.mv = 1; c.cd = T + 1.4; D.evt(W, { k: 'flash', s }); D.addNoise(W, c.x, c.z, c.f, 5, s); for (const e of W.ents) if (e.alive && !e.slp && e.f === c.f) { const d = Math.hypot(e.x - c.x, e.z - c.z); if (d > 7 || !fr(e.x, e.z, 0.85) || !los(W, c.f, c.x, c.z, e.x, e.z)) continue; if (e.k === 'glass' && D.banish) { D.banish(W, e); W.seen.glass = 1; } else if (e.k === 'shade') { e.st = 3; e.t = 14; e.tgt = -1; e.flee = null; } else if (e.k === 'suit' || e.k === 'lost') e.stun = Math.max(e.stun, 3); } return true; }
+        if (it.k === 'flare') { const o = { x: c.x + Math.sin(yaw) * 0.6, z: c.z + Math.cos(yaw) * 0.6, y: c.y, f: c.f }; D.collide(W, o, 0.15); W.flares.push({ x: r1(o.x), z: r1(o.z), y: r1(D.groundY(F, o.x, o.z, c.f)), f: c.f, t: 60 }); D.evt(W, { k: 'flare', s, x: o.x, z: o.z, f: c.f }); }
+        else if (it.k === 'foam') { let b = null, bd = 2.3; for (const q of W.items) if (q && !q.gone && SCRAP[q.k] && q.c < 1 && q.v0 && ((q.by < 0 && q.f === c.f) || c.inv.includes(q.i))) { const mine = c.inv.includes(q.i), d = mine ? 1.2 + q.c : Math.hypot(q.x - c.x, q.z - c.z); if (d < bd && (mine || d < 0.8 || fr(q.x, q.z, 0.9))) { bd = d; b = q; } } if (!b) { say(2); return true; } b.c = Math.min(1, r1((b.c + 0.25) * 100) / 100); b.v = Math.round(b.v0 * b.c); b.mv = 1; D.evt(W, { k: 'foam', s, it: b.i, p: Math.round(b.c * 100) }); }
+        else if (it.k === 'cell') { let b = null; for (const id of c.inv) if (id >= 0) { const q = W.items[id], m = D.toolCharge(q.k); if ((q.k === 'flash' || q.k === 'pro') && q.ch < m * 0.95 && (!b || q.ch / m < b.ch / D.toolCharge(b.k))) b = q; } if (!b) { say(3); return true; } b.ch = D.toolCharge(b.k); b.mv = 1; D.evt(W, { k: 'cell', s }); }
+        else if (it.k === 'lure') { const o = { x: c.x + Math.sin(yaw) * 0.6, z: c.z + Math.cos(yaw) * 0.6, y: c.y, f: c.f }; D.collide(W, o, 0.15); W.lures.push({ x: r1(o.x), z: r1(o.z), y: r1(D.groundY(F, o.x, o.z, c.f)), f: c.f, t: 28 }); D.evt(W, { k: 'lure', s, x: o.x, z: o.z, f: c.f }); }
+        else if (it.k === 'med') { const m = W.chars.find((o) => o !== c && o.alive && o.f === c.f && o.hp < 96 && Math.hypot(o.x - c.x, o.z - c.z) < 2.3 && fr(o.x, o.z, 0.9)) || (c.hp < 96 ? c : null); if (!m) { say(4); return true; } m.hp = Math.min(100, m.hp + 50); D.evt(W, { k: 'med', s, o: m.s }); }
+        else if (it.k === 'wedge') { let b = null, bd = 2.5; for (const d of W.doors) if (!d.open && !d.broken && !d.wg && d.f === c.f) { const q = Math.hypot(d.x - c.x, d.z - c.z); if (q < bd) { bd = q; b = d; } } if (!b) { say(5); return true; } b.wg = 1; D.evt(W, { k: 'wedge', s, d: b.id }); }
+        else if (it.k === 'rope') { let b = null, bd = 2.6; for (const h of W.holes) { const q = Math.hypot(h.x - c.x, h.z - c.z); if (!h.rope && !h.lad && c.f === 0 && q < bd) { bd = q; b = h; } } if (!b) { say(6); return true; } b.rope = 1; it.ch = 1; D.evt(W, { k: 'rope', h: b.id, s }); }
+        c.cd = T + 0.9; used(W, c, it); return true;
+      }
+    }
+    return false;
+  }
+  const SAY = ['', '플래시 전구를 다 썼음', '손볼 고철이 없음', '채울 손전등이 없음', '다친 사람이 없음', '쐐기를 물릴 닫힌 문이 없음', '밧줄을 걸 구멍이 없음'];
+
+  /* 몸에 주는 것: 양쪽 화면에서 같은 값 */
+  const siteSpeed = (W, c) => (W.F.heaters ? 1 - 0.27 * (1 - (c.tmp == null ? 1 : c.tmp)) : 1) * (W.water ? 1 - Math.min(0.42, depth(W, c) * 0.42) : 1) * (c.tow ? towK(W) : 1);
+  const siteRest = (W, c) => (W.F.heaters ? 0.45 + 0.55 * (c.tmp == null ? 1 : c.tmp) : 1) * (carries(W, c, 'wcandle') ? 0.5 : 1);
+  const extraKg = (it) => (it.k === 'wweight' ? it.ch || 0 : 0);
+
+  /* ======================= 온라인 묶기 ======================= */
+  function packSite(W) {
+    const B = W.big, q = (L) => L.map((o) => [Math.round(o.x * 10), Math.round(o.z * 10), Math.round((o.y || 0) * 10), o.f, Math.round(o.t)]);
+    return [W.sc, Math.round(W.water * 100), W.pumpOn, W.call.on, Math.round(W.call.t), W.rub, W.lampD, q(W.flares), q(W.lures), W.doors.filter((d) => d.wg).map((d) => d.id), W.F.heaters ? W.chars.map((c) => Math.round(c.tmp * 100)) : 0, W.holes.map((h) => (h.rope ? 1 : 0)).join(''), B ? [B.bolt, B.by, B.win, Math.round(B.x * 100), Math.round(B.z * 100), Math.round(B.yaw * 100)] : 0, W.chars.map((c) => (c.boltT > 0 ? Math.round(c.boltT * 10) : 0))];
+  }
+  function unpackSite(W, a, me) {
+    if (!Array.isArray(a) || !W.call) return; W.sc = a[0]; const w = a[1] / 100; W.water = Math.abs(w - W.water) < 0.05 && W.water ? W.water + (w - W.water) * 0.3 : w; W.pumpOn = a[2]; W.call.on = a[3]; W.call.t = a[4]; W.rub = a[5] || []; W.lampD = a[6] || [];
+    const u = (L) => (L || []).map((o) => ({ x: o[0] / 10, z: o[1] / 10, y: o[2] / 10, f: o[3], t: o[4] })); W.flares = u(a[7]); W.lures = u(a[8]); for (const d of W.doors) d.wg = a[9].includes(d.id) ? 1 : 0; if (a[10]) W.chars.forEach((c, i) => { c.tmp = a[10][i] / 100; }); W.holes.forEach((h, i) => { h.rope = a[11][i] === '1' ? 1 : 0; });
+    if (a[12] && W.big) { const B = W.big; B.bolt = a[12][0]; B.by = a[12][1]; B.win = a[12][2]; B.x = a[12][3] / 100; B.z = a[12][4] / 100; B.yaw = a[12][5] / 100; for (const c of W.chars) c.tow = B.by.includes(c.s) ? 1 : 0; } W.chars.forEach((c, i) => { c.boltT = (a[13][i] || 0) / 10; }); void me;
+  }
+  Object.assign(D, { NRM, SAY, bigItem, carries, depth, doorPw, extraKg, isLast, leakOn, packSite, perOf, quakeNoise, siteAct, siteInit, siteRest, siteSpeed, siteTick, towN, unpackSite, zoneOnAt }); void TOOLS; void roomAt;
+})();
