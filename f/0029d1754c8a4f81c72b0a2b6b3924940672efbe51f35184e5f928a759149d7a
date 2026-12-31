@@ -1,0 +1,881 @@
+/* 폐건물 회수 하청 R2 — 1인칭 화면 · 조작 · 온라인 · 판 진행. window.SV_VIEW
+   그리기는 gfx.js(도트 3D) · world.js(시설 · 빛 지도) · actors.js(뼈대 동작), 창은 hud.js · term.js, 소리는 audio.js.
+   온라인: 내 몸은 내 기기가 움직이고(예측) 15Hz로 알림. 개체 · 고철 · 문 · 체력은 호스트(hostSend), 단계는 api.setState. */
+(function () {
+  'use strict';
+  const L = window.Lounge, THREE = window.THREE, V = {}, TAU = Math.PI * 2;
+  const clamp = (v, a, b) => (v < a ? a : v > b ? b : v), lerp = (a, b, k) => a + (b - a) * k, damp = (r, dt) => 1 - Math.exp(-r * dt);
+  const ad = (a, b) => { let d = (a - b) % TAU; if (d > Math.PI) d -= TAU; if (d < -Math.PI) d += TAU; return d; };
+  /* 동작 하나가 1초에 가는 거리(m) — 걸음 속도에 맞춰 재생 속도를 바꿔 발이 미끄러지지 않게 (tools/salvage의 SPEED 표와 같은 값) */
+  const SPD_A = { walk: 2.0, run: 4.4, sneak: 0.95, push: 1.5, e_stalk: 1.0, e_rush: 4.8, l_drag: 0.7, s_walk: 0.95, 'shade:walk': 1.6, 'shade:rush': 4.0, 'shade:flee': 4.2, 'ear:walk': 1.4, 'ear:run': 5.0, 'warden:walk': 1.1, 'warden:charge': 5.0, 'slow:walk': 1.32 };   // 모형 동작이 만들어진 걸음 속도(m/초)
+
+  V.mount = function (root, api, D, hooks) {
+    const h = L.h, SPD = () => (L.debug && L.debug.speed) || 1, TID = D.gfxTier(), low = TID === 'low';
+    let touch = D.touchOnly();
+    const wrap = h('div', { class: 'sv-wrap', style: { position: 'absolute', inset: '0', overflow: 'hidden', background: '#050606', userSelect: 'none', touchAction: 'none' } }), cv = h('canvas', { class: 'sv3d' });
+    root.append(wrap); wrap.append(cv);
+    let gfx; try { gfx = window.SALVAGE_GFX.make(THREE, cv, TID); } catch (e) { hooks.progress(1, '3D 그래픽을 켜지 못했어요.'); return { update() {}, destroy() { wrap.remove(); } }; }
+    const Q = gfx.Q, scene = new THREE.Scene(), cam = new THREE.PerspectiveCamera(72, 1, 0.04, 90); cam.rotation.order = 'YXZ'; scene.add(cam);
+    const DBG = window.SV_DBG = { scene, gfx, cam };
+    let vw = 1, vh = 1, AC = null, WD = null; const fogC = new THREE.Color(0x0a0d0c); scene.fog = new THREE.FogExp2(fogC, 0.05); scene.background = fogC;
+    /* ----- 빛(개수 고정) ----- */
+    const spots = [], pts = []; for (let i = 0; i < Q.spots; i++) { const s = new THREE.SpotLight(0xffe6c0, 0, 0, 0.5, 1.0, 1.0); if (i === 0 && Q.shadow) { s.castShadow = true; s.shadow.mapSize.set(Q.shadow, Q.shadow); s.shadow.camera.near = 0.25; s.shadow.camera.far = 24; s.shadow.bias = -0.0012; s.shadow.normalBias = 0.04; } scene.add(s, s.target); spots.push(s); }
+    for (let i = 0; i < Q.pts; i++) { const p = new THREE.PointLight(0xffc890, 0, 0, 2); scene.add(p); pts.push(p); }
+    /* 하늘 */
+    const sky = new THREE.Mesh(new THREE.SphereGeometry(80, 24, 12), new THREE.ShaderMaterial({ side: THREE.BackSide, depthWrite: false, fog: false, uniforms: { top: { value: new THREE.Color(0.006, 0.009, 0.013) }, bot: { value: new THREE.Color(0.040, 0.050, 0.058) } }, vertexShader: 'varying vec3 p; void main(){ p = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+      fragmentShader: 'uniform vec3 top, bot; varying vec3 p; float h(vec2 q){ return fract(sin(dot(q, vec2(12.9, 78.2))) * 43758.5); } float n(vec2 q){ vec2 i = floor(q), f = fract(q); f = f * f * (3.0 - 2.0 * f); return mix(mix(h(i), h(i + vec2(1., 0.)), f.x), mix(h(i + vec2(0., 1.)), h(i + vec2(1., 1.)), f.x), f.y); } void main(){ float k = smoothstep(-0.02, 0.55, p.y); vec2 q = p.xz / max(0.12, p.y + 0.15) * 1.6; float c = n(q) * 0.6 + n(q * 2.3) * 0.4; gl_FragColor = vec4(mix(bot, top, k) * (0.75 + c * 0.6), 1.0); }' })); sky.frustumCulled = false; sky.renderOrder = -10; scene.add(sky);
+    /* 동료 손전등 빛기둥 · 빛 속 먼지 · 튀는 조각(불꽃 · 피) */
+    const coneG = new THREE.ConeGeometry(1, 1, 20, 1, true); coneG.translate(0, -0.5, 0);
+    const cones = spots.slice(1).map(() => { const m = new THREE.Mesh(coneG, new THREE.ShaderMaterial({ transparent: true, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, uniforms: { op: { value: 0.05 } }, vertexShader: 'varying float y; varying vec3 n, e; void main(){ y = -position.y; vec4 v = modelViewMatrix * vec4(position, 1.0); n = normalize(normalMatrix * normal); e = normalize(-v.xyz); gl_Position = projectionMatrix * v; }', fragmentShader: 'uniform float op; varying float y; varying vec3 n, e; void main(){ float a = pow(1.0 - y, 1.6) * pow(abs(dot(n, e)), 1.4) * op; gl_FragColor = vec4(vec3(1.0, 0.86, 0.62) * a, a); }' })); m.visible = false; m.frustumCulled = false; scene.add(m); return m; });
+    const NP = 220, pA = new Float32Array(NP * 3), pC = new Float32Array(NP * 3), pS = new Float32Array(NP), PT = [...Array(NP)].map(() => ({ t: 0 })); let pi = 0; const pG = new THREE.BufferGeometry(); pG.setAttribute('position', new THREE.BufferAttribute(pA, 3)); pG.setAttribute('col', new THREE.BufferAttribute(pC, 3)); pG.setAttribute('sz', new THREE.BufferAttribute(pS, 1));
+    const pM = new THREE.ShaderMaterial({ uniforms: { hh: { value: 450 } }, vertexShader: 'attribute vec3 col; attribute float sz; varying vec3 c; uniform float hh; void main(){ c = col; vec4 v = modelViewMatrix * vec4(position, 1.0); gl_Position = projectionMatrix * v; gl_PointSize = sz > 0.0 ? max(1.0, floor(sz * hh / -v.z)) : 0.0; }', fragmentShader: 'varying vec3 c; void main(){ gl_FragColor = vec4(c, 1.0); }' }), parts = new THREE.Points(pG, pM); parts.frustumCulled = false; scene.add(parts);
+    function burst(kind, x, y, z, n, dir) { const li = WD ? 0.12 + WD.lightAt(x, z, y < -1.5 ? 1 : 0) * 0.5 : 0.3; for (let i = 0; i < n; i++) { const p = PT[pi = (pi + 1) % NP], a = Math.random() * TAU, s = Math.random(); p.t = p.l = kind === 'spark' ? 0.25 + s * 0.3 : kind === 'dust' ? 0.7 + s : 0.6 + s * 0.5; p.k = kind; p.x = x; p.y = y; p.z = z; const v = kind === 'dust' ? 0.5 : kind === 'spark' ? 3.4 : 2.1; p.vx = Math.cos(a) * v * s + (dir ? dir[0] : 0); p.vz = Math.sin(a) * v * s + (dir ? dir[1] : 0); p.vy = kind === 'dust' ? 0.3 * s : (0.6 + Math.random()) * v * 0.55; p.c = kind === 'spark' ? [2.4, 1.5 + s * 0.6, 0.6] : kind === 'zap' ? [0.9, 1.7, 2.6] : kind === 'dust' ? [0.3 * li, 0.28 * li, 0.24 * li] : [(0.42 + s * 0.2) * (0.3 + li), 0.03 * (0.3 + li), 0.025 * (0.3 + li)]; p.s = kind === 'dust' ? 0.02 : 0.018 + s * 0.022; p.f = y < -1.5 ? -4 : 0; } }
+    function partTick(dt) { for (let i = 0; i < NP; i++) { const p = PT[i]; if (p.t > 0) { p.t -= dt; p.vy -= (p.k === 'dust' ? 0.4 : 9) * dt; p.x += p.vx * dt; p.y += p.vy * dt; p.z += p.vz * dt; if (p.y < p.f + 0.02) { p.y = p.f + 0.02; p.vx = p.vz = p.vy = 0; } pS[i] = p.t > 0 ? p.s * Math.min(1, p.t / p.l * 3) : 0; pA[i * 3] = p.x; pA[i * 3 + 1] = p.y; pA[i * 3 + 2] = p.z; pC.set(p.c, i * 3); } else pS[i] = 0; } pG.attributes.position.needsUpdate = pG.attributes.col.needsUpdate = pG.attributes.sz.needsUpdate = true; pM.uniforms.hh.value = gfx.H / (2 * Math.tan(cam.fov * Math.PI / 360)); }
+    const dN = low ? 0 : 150, dA = new Float32Array(Math.max(3, dN * 3)); for (let i = 0; i < dN * 3; i++) dA[i] = Math.random() * 6; const dG = new THREE.BufferGeometry(); dG.setAttribute('position', new THREE.BufferAttribute(dA, 3));
+    const dust = new THREE.Points(dG, new THREE.ShaderMaterial({ transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, uniforms: { t: { value: 0 }, c: { value: new THREE.Vector3() }, d: { value: new THREE.Vector3() }, on: { value: 0 } }, vertexShader: 'uniform float t, on; uniform vec3 c, d; varying float a; void main(){ vec3 p = position + vec3(sin(t * 0.3 + position.y) * 0.3, t * 0.03, cos(t * 0.23 + position.x) * 0.3); p = mod(p - c + 3.0, 6.0) - 3.0; float l = length(p); a = on * smoothstep(0.88, 0.97, dot(p / l, d)) * (1.0 - smoothstep(1.2, 3.0, l)) * smoothstep(0.3, 0.7, l); gl_Position = projectionMatrix * viewMatrix * vec4(p + c, 1.0); gl_PointSize = 1.0; }', fragmentShader: 'varying float a; void main(){ if (a < 0.02) discard; gl_FragColor = vec4(vec3(1.0, 0.9, 0.7) * a * 0.22, 1.0); }' })); dust.frustumCulled = false; scene.add(dust);
+
+    /* ----- 상태 ----- */
+    let keysT = 0, st = null, W = null, wkey = '', dead = false, raf = 0, last = 0, acc = 0, paused = false, ready = false, warming = false, phaseSeq = -1, phaseT = 0, sentSeq = -1, tipT = 0;
+    const isHost = () => !api.online || api.isHost, testBot = () => !!(L.debug && (L.debug.autoplay || (L.debug.noTut && api.online)));
+    const mySeat = () => { const m = api.mySeats(); return m.length ? m[0] : -1; }, isAI = (s) => { const p = api.players[s]; return !p || !!p.ai; };
+    const humanHere = (s) => { const p = api.players[s]; return !!p && !p.ai && (!api.online || !!p.local) && !testBot(); };
+    function controlledHere(s) { const p = api.players[s]; if (!p) return false; if (!api.online) return true; if (api.isHost) return !!p.ai || !!p.local; return !!p.local && !p.ai; }
+    const botHere = (s) => controlledHere(s) && (isAI(s) || testBot()), nm = (s) => String((api.players[s] && api.players[s].name) || (st && st.nm && st.nm[s]) || (s + 1) + '번').slice(0, 10), key = () => 'v' + (st ? st.rid : 0);
+    const A = window.SALVAGE_AUDIO(), mineC = () => { const s = mySeat(); return W && s >= 0 ? W.chars[s] : null; }, meDead = () => { const c = mineC(); return !c || !c.alive; }, itemName = D.iname;
+    const mdl = (k) => (D.TOOLS[k] || D.MISC[k] ? 't_' : D.SCRAP[k] && D.SCRAP[k][4] === 3 ? 'b_' : 's_') + (D.MODEL && D.MODEL[k] || k);
+
+    const X = { D, L, h, wrap, api, st: () => st, W: () => W, me: mineC, spec: () => specC(), dead: meDead, nm, isAI, seat: mySeat, testBot, touch: () => touch, icon: D.iconHtml, iname: itemName, color: (s) => (api.players[s] && api.players[s].color) || '#999', send: (r) => send(r), sel: (i) => selSlot(i), aim: () => aimPoint(), depotSend: (r) => depotSend(r), onMap: (on) => { if (on) plExit(); } };
+    const hud = window.SALVAGE_HUD.make(X), wheel = hud.wheel, map = hud.map, note = hud.note, logLine = hud.line;
+
+    /* ----- 시설 짓기 ----- */
+    const itemM = {}, entO = {}, crewO = {}, stains = []; let explored = null;
+    function clearWorld() {
+      if (WD) { scene.remove(WD.group); WD.dispose(); WD = null; } for (const k in itemM) { scene.remove(itemM[k]); delete itemM[k]; }
+      for (const o of [entO, crewO]) for (const k in o) { scene.remove(o[k].g); o[k].a.dispose(); delete o[k]; } for (const m of markers) { scene.remove(m.sp); m.sp.material.dispose(); } markers.length = 0; for (const m of stains) scene.remove(m); stains.length = 0; vmClear();
+    }
+    function buildWorld() {
+      clearWorld(); WD = window.SALVAGE_WORLD.make(gfx, D).build(W); scene.add(WD.group); fogC.setHex(WD.fog); map.reset(W.F); DBG.WD = WD;
+      for (let s = 0; s < st.n; s++) { const a = AC.actor('p_crew' + (s % 4 + 1)), g = new THREE.Group(); g.add(a.mesh); a.play('idle', { fade: 0 }); scene.add(g); g.visible = false; crewO[s] = { g, a, held: {}, cur: '' }; }
+    }
+    function stain(x, y, z, big) { const m = new THREE.Mesh(gfx.geo(big ? 'dc_pool' : 'dc_splat'), gfx.matOf('dc_pool', 'matC')); m.position.set(x, y + 0.014 + stains.length * 0.0004, z); m.rotation.y = Math.random() * TAU; if (big) { m.userData.gr = 0; m.scale.setScalar(0.15); } scene.add(m); stains.push(m); if (stains.length > 24) scene.remove(stains.shift()); }
+
+    /* ----- 물건 · 작업자 · 개체 ----- */
+    function syncItems(dt) {
+      for (const it of W.items) {
+        let m = itemM[it.i]; if (!it) continue; if (it.gone || it.by >= 0 || it.in >= 0) { if (m) { m.visible = false; m.userData.new = 1; } continue; }
+        if (m && m.userData.k !== it.k) { scene.remove(m); m = null; } if (!m) { m = itemM[it.i] = gfx.mesh(mdl(it.k)); scene.add(m); m.userData.y = it.y; m.userData.k = it.k; }
+        const u = m.userData; if (u.new) { u.new = 0; u.y = it.y + 0.7; u.v = 0; } if (u.y > it.y && !it.lf) { u.v = (u.v || 0) + 12 * dt; u.y = Math.max(it.y, u.y - u.v * dt); } else u.y = it.y;   // 놓으면 손 높이에서 떨어짐
+        m.visible = true; m.position.set(it.x, u.y, it.z); m.rotation.y = (it.yaw || 0) + (it.k === 'cart' ? Math.PI : 0); if (it.k === 'cart') cartLoad(m, it);
+      }
+    }
+    /* 손수레에 실린 것: 손수레 모형에 매달아 그림(손수레 앞 = -Z) */
+    function cartLoad(m, cart) {
+      const L2 = m.userData.ld || (m.userData.ld = {}), on = {}; for (const q of D.cartItems(W, cart)) { on[q.i] = 1; const o = D.slotPos(q), sg = q.sl + q.k; let e = L2[q.i]; if (e && e.sg !== sg) { m.remove(e.m); e = null; } if (!e) { e = L2[q.i] = { sg, m: gfx.mesh(mdl(q.k)) }; e.m.position.set(-o[0], o[2], -o[1]); e.m.rotation.y = q.k === 'cart' ? 0 : ((q.i * 1.7) % 1 - 0.5) * 0.5 + (D.slotsOf(q) > 1 ? 0 : Math.PI / 2 * (q.i % 2)); m.add(e.m); } } for (const i in L2) if (!on[i]) { m.remove(L2[i].m); delete L2[i]; }
+    }
+    function put(o, bone, name, pos, rot) {   // 뼈에 물건 붙이기(같으면 그대로)
+      const c = o.held[bone]; if (c && c.name === name) return c.m; if (c) { c.m.parent.remove(c.m); delete o.held[bone]; } if (!name) return null;
+      const b = bone === 'root' ? o.g : o.a.bone(bone); if (!b) return null; const m = gfx.mesh(name); if (pos) m.position.set(pos[0], pos[1], pos[2]); if (rot) m.rotation.set(rot[0], rot[1], rot[2]); b.add(m); o.held[bone] = { m, name }; return m;
+    }
+    // 쥐는 법: 동작 이름 · 붙이는 자리(칸 = 1/16m) · 회전(도) — [3인칭, 1인칭]. 값은 tools/salvage/crew.py의 ATTACH 표
+    const R3 = (a) => a.map((v) => v * Math.PI / 180), P3 = (a) => a.map((v) => v / 16), HB = (k) => ({ flash: 'torch', pro: 'low', med: 'low', cell: 'low', shovel: 'tool', stun: 'hold', flare: 'hold', walkie: 'hold', scan: 'hold', hack: 'hold', cam: 'hold', lure: 'hold', foam: 'hold' })[k] || 'item';
+    const GRIP = { torch: [[180, 0, 0], [180, 0, 0]], low: [[0, 0, 0], [180, 0, 0]], tool: [[0, 0, 0], [0, 0, 0]], hold: [[90, 0, 0], [90, 0, 0]], item: [[-96, 0, -96], [-97, 1, -97]] }, STICK = { stun: 1, flare: 1 };
+    const grip = (k, fp) => { const h = HB(k), it = h === 'item'; return { pose: (fp ? 'v_' : '') + (it ? (fp ? 'item' : 'carry1') : h), pos: P3(it ? (fp ? [0.75, -2.2, 0] : [1.1, -1.5, 0]) : fp ? [0.62, -1.95, 0] : [0, -1.3, 0]), rot: R3(STICK[k] ? [0, 0, 0] : GRIP[h][fp ? 1 : 0]) }; };
+    const once = (o, k, L2) => { if (!o.a.has(k)) return; const c = o.a.clip(k); if (L2 === 'upper') { o.a.play(k, { layer: 'upper', restart: true }); o.upT = c.len; } else { o.a.play(k, { restart: true, fade: 0.08 }); o.oneT = c.len; o.cur = ''; } };
+    const loco = (o, k, sp, base) => { const s = SPD_A[base || k] || 0; o.a.play(k, { fade: 0.2, speed: s ? clamp(sp / s, 0.35, 2.2) : 1 }); };
+    function crewTick(dt) {
+      const spec = specC();
+      for (const c of W.chars) {
+        const o = crewO[c.s]; if (!o) continue; const own = c.s === mySeat() && (c.alive || dieT > 0), hide = own || (spec && spec.s === c.s && meDead());
+        if (!c.alive) { if (!o.die) { o.die = 1; o.a.play('', { layer: 'upper' }); o.a.play('die', { fade: 0.1 }); for (const b in o.held) put(o, b, ''); o.dx = c.x; o.dz = c.z; o.dy = D.groundY(W.F, c.x, c.z, c.f); } o.g.visible = !own; o.g.position.set(o.dx, o.dy, o.dz); o.a.tick(dt); continue; }
+        o.g.visible = !hide; if (o.px == null) { o.px = c.rx; o.pz = c.rz; } const sp = Math.min(7, Math.hypot(c.rx - o.px, c.rz - o.pz) / Math.max(dt, 1e-3)); o.px = c.rx; o.pz = c.rz; o.sp = lerp(o.sp || 0, sp, damp(9, dt)); if (hide) continue;
+        o.g.position.set(c.rx, c.ry, c.rz); o.g.rotation.y = c.ryaw;
+        const s = o.sp; if (o.oneT > 0) o.oneT -= dt; else if (c.grab >= 0) o.a.play('grabbed', { fade: 0.12 }); else if (c.climb > 0) o.a.play('climb'); else if (c.fall > 0) o.a.play('fall', { fade: 0.08 }); else if (c.hold >= 0 && W.items[c.hold] && W.items[c.hold].k === 'cart') o.a.play('push', { fade: 0.2, speed: s > 0.15 ? clamp(s / SPD_A.push, 0.4, 2.2) : 0 }); else if (c.cr) s > 0.25 ? loco(o, 'sneak', s) : o.a.play('crouch'); else if (s > 4.2) loco(o, 'run', s); else if (s > 0.25) loco(o, 'walk', s); else o.a.play('idle');
+        const hid = c.hold >= 0 ? c.hold : c.help >= 0 ? -1 : c.inv[c.sel], it = hid >= 0 ? W.items[hid] : null, two = c.hold >= 0, isC = two && it && it.k === 'cart', tool = it && D.TOOLS[it.k] && gfx.has('h_' + it.k), li = c.light && D.lightItem(W, c);
+        const gr = it && !two ? grip(it.k, 0) : null; if (o.upT > 0) o.upT -= dt; else o.a.play(c.help >= 0 || (two && it && D.SCRAP[it.k] && D.SCRAP[it.k][4] >= 2) ? 'lift' : isC ? '' : two ? 'carry' : it ? gr.pose : li ? 'torch' : '', { layer: 'upper' });
+        const hn = two || !it ? '' : tool ? 'h_' + it.k : mdl(it.k), H = gr || (li ? grip('flash', 0) : null); put(o, 'handR', hn || (li && !it && !two ? 'h_' + li.k : ''), H && H.pos, H && H.rot);
+        if (isC) { c.cl = lerp(c.cl || 1.02, D.cartReach(W, c), damp(8, dt)); const m = put(o, 'root', 't_cart', [0, 0, 1.06], [0, Math.PI, 0]); if (m) { m.position.z = c.cl + 0.04; cartLoad(m, it); } } else put(o, 'root', two && it ? mdl(it.k) : '', [0, 0.78 - (c.cr ? 0.3 : 0), 0.52]);
+        o.a.add.head = [clamp(-(c.pit || 0) * 40, -35, 35), 0, 0]; o.a.tick(dt);
+      }
+    }
+    const ENTM = { echo: 'p_echo', lost: 'p_lost', suit: 'p_suit' };
+    function entPose(e, o) {   // 개체 상태 → 되풀이 동작
+      const s = o.sp, mv = (w, r, lim) => (r && s > lim ? [r, s] : s > 0.12 ? [w, s] : ['idle', 0]);
+      switch (e.k) {
+        case 'shade': return e.st === 1 ? ['freeze', 0] : e.st === 3 && s > 0.3 ? ['flee', s] : mv('walk');
+        case 'ear': return e.st === 1 ? ['listen', 0] : mv('walk', 'run', 2.6);
+        case 'echo': return e.st === 2 ? ['e_grab', 0] : s > 0.12 ? (s > 3.6 ? ['e_rush', s] : ['e_stalk', s]) : ['idle', 0];
+        case 'hang': return e.st === 2 ? ['hold', 0] : ['idle', 0];
+        case 'warden': return e.st === 1 ? ['growl', 0] : mv('walk', 'charge', 2.6);
+        default: return mv('walk', 'run', 3);
+      }
+    }
+    function entTick(dt) {
+      for (const e of W.ents) {
+        let o = entO[e.i]; if (!o || o.k !== e.k) { if (o) { scene.remove(o.g); o.a.dispose(); } const mn = ENTM[e.k] || 'e_' + e.k, a = gfx.has(mn) && AC.actor(mn); if (!a) continue; const g = new THREE.Group(); g.add(a.mesh); scene.add(g); o = entO[e.i] = { g, a, k: e.k, held: {}, sp: 0, dT: 0 }; a.play('idle', { fade: 0 }); }
+        if (!isHost() && e.tx != null) { const k = damp(10, dt); e.x += (e.tx - e.x) * k; e.z += (e.tz - e.z) * k; e.y += (e.ty - e.y) * k; e.yaw += ad(e.tyaw, e.yaw) * k; } if (!isHost() || e.rx == null) { e.rx = e.x; e.ry = e.y; e.rz = e.z; e.ryaw = e.yaw; }
+        if (!e.alive) { if (!o.die) { o.die = 1; once(o, 'die'); o.oneT = 99; if (o.a.has('die') && e.k !== 'hang') { stain(e.rx, -e.f * D.FH, e.rz, 1); } } o.dT += dt; o.g.visible = o.dT < 40 && (o.a.has('die') || o.dT < 1); if (e.k === 'hang') o.fall = Math.min(1, (o.fall || 0) + dt * 2.2); o.g.position.set(e.rx, e.k === 'hang' ? -e.f * D.FH + D.CEIL : e.ry, e.rz); o.a.tick(dt); continue; }
+        const v = Math.hypot(e.rx - (o.px == null ? e.rx : o.px), e.rz - (o.pz == null ? e.rz : o.pz)) / Math.max(dt, 1e-3); o.px = e.rx; o.pz = e.rz; o.sp = lerp(o.sp, Math.min(v, 8), damp(8, dt)); if (e.spd === 0 && o.sp < 0.3) o.sp = 0;
+        const hy = e.k === 'hang' ? -e.f * D.FH + D.CEIL : e.ry; o.g.position.set(e.rx, hy, e.rz); { const gd = D.gapDist(W.F, e.rx, e.rz, e.f), g = 1 - clamp((gd - 0.45) / 0.8, 0, 1), q = SQZ[e.k]; if (q) { o.sq = lerp(o.sq || 0, g, damp(9, dt)); o.a.mesh.scale.set(1 - q[0] * o.sq, 1 - q[1] * o.sq, 1); } } o.g.rotation.y = e.ryaw;   // 문간에서는 몸을 움츠림
+        if (e.k === 'hang' && e.st === 2 && o.pst !== 2) once(o, 'drop'); if (e.k === 'hang' && e.st === 3 && o.pst === 2) once(o, 'rise'); if (e.k === 'ear' && e.st === 2 && o.pst !== 2) once(o, 'alert'); if (e.k === 'warden' && e.st === 2 && o.pst !== 2) once(o, 'alert'); if (e.k === 'echo' && e.st === 1 && o.pst === 0) o.al = 1; o.pst = e.st;
+        const [k, s] = entPose(e, o); if (e.stun > 0.5) { o.a.play(o.a.has('stun') ? 'stun' : 'hurt', { fade: 0.1 }); o.oneT = 0; } else if (o.oneT > 0) o.oneT -= dt; else loco(o, o.a.has(k) ? k : 'walk', s, e.k + ':' + k);
+        o.g.visible = Math.abs(e.ry - cam.position.y) < 5.5; if (o.g.visible) o.a.tick(dt);
+      }
+    }
+    const SQZ = { shade: [0, 0.09], warden: [0.34, 0], slow: [0.22, 0.16], ear: [0.1, 0] };
+    const entDo = (kind, x, z, k) => { let b = null, bd = 3; for (const e of W.ents) if (e.k === kind && e.alive) { const d = Math.hypot(e.x - x, e.z - z); if (d < bd) { bd = d; b = e; } } const o = b && entO[b.i]; if (!o) return; const at = ({ 'warden:attack': 0.4, 'ear:bite': 0.18, 'slow:attack': 0.8 })[kind + ':' + k]; once(o, k); if (at && o.a.has(k)) { o.a.set('full', at); o.oneT = Math.max(0.1, o.oneT - at); } };   // 규칙은 맞는 순간에 알려 오므로 때리기 직전부터
+
+    /* ----- 1인칭 손 -----  눈을 원점으로 절반 크기로 그려 벽에 덜 파묻히게(보이는 모습은 같음) */
+    const vg = new THREE.Group(); vg.rotation.y = Math.PI; vg.scale.setScalar(0.5); cam.add(vg); let vm = null, vOne = 0, vSway = [0, 0], vKey = '';
+    function vmClear() { if (vm) { vg.remove(vm.g); vm.a.dispose(); vm = null; } }
+    function vDo(k) { if (!vm || !vm.a.has(k)) return; vm.a.play(k, { restart: true, fade: 0.05 }); vOne = vm.a.clip(k).len; }
+    function vmTick(dt) {
+      const c = mineC(), on = c && c.alive && st.ph === 'shift'; vg.visible = !!on; if (!on) return;
+      if (!vm) { const a = gfx.has('v_arms1') && AC.actor('v_arms' + (c.s % 4 + 1)); if (!a) return; const g = new THREE.Group(); g.add(a.mesh); vg.add(g); vm = { a, g, held: {} }; a.mesh.traverse((o) => { o.castShadow = false; }); }
+      const it = c.hold >= 0 ? W.items[c.hold] : D.selItem(W, c), sp = Math.hypot(c.vx, c.vz), S = it && D.SCRAP[it.k], isL = it && (it.k === 'flash' || it.k === 'pro'), li = c.light && D.lightItem(W, c);
+      let k = 'v_idle'; if (c.climb > 0) k = 'v_climb'; else if (c.grab >= 0) k = 'v_hurt'; else if (c.hold >= 0 && it && it.k === 'cart') k = 'v_cart'; else if (c.hold >= 0 || c.help >= 0) k = 'v_two'; else if (it) k = grip(it.k, 1).pose; else if (li) k = grip(li.k, 1).pose; else if (c.run && sp > 3) k = 'v_run';
+      if (vOne > 0) vOne -= dt; else vm.a.play(k, { fade: 0.16, speed: k === 'v_run' ? 1 : 1 });
+      const show = isL ? it : !it && li ? li : it, two = c.hold >= 0, nmH = !show || two ? '' : D.TOOLS[show.k] && gfx.has('h_' + show.k) ? 'h_' + show.k : mdl(show.k), HH = show ? grip(show.k, 1) : null; const m1 = put(vm, 'handR', nmH, HH && HH.pos, HH && HH.rot); if (m1 && show.k === 'ladder' && !m1.userData.lad) { m1.userData.lad = 1; m1.rotateY(Math.PI / 2); m1.position.y -= 0.12; } if (m1) m1.castShadow = false;
+      if (c.hold >= 0 && it && it.k === 'cart') { c.cl = lerp(c.cl || 1.02, D.cartReach(W, c), damp(8, dt)); const m2 = put(vm, 'root', 't_cart', P3([0, -20.4, 20.5]), R3([0, 180, 0])); if (m2) { cartLoad(m2, it); m2.position.z = 1.28 - (1.02 - c.cl) * 0.8; } }
+      const big = c.hold >= 0 && it && it.k === 'cart' ? null : c.hold >= 0 ? it : c.help >= 0 ? W.items[c.help] : null; if (big) { const bb = gfx.geo(mdl(big.k)); if (!bb.boundingBox) bb.computeBoundingBox(); const b = bb.boundingBox, w = Math.max(b.max.x - b.min.x, b.max.z - b.min.z), hh = b.max.y - b.min.y; const m2 = put(vm, 'root', mdl(big.k), [0, -0.33 - hh * 0.92, 0.46 + w * 0.45]); if (m2) m2.castShadow = false; } else if (!(c.hold >= 0 && it && it.k === 'cart')) put(vm, 'root', '');
+      vSway[0] = lerp(vSway[0], clamp(ad(yaw, vLast[0]) / Math.max(dt, 0.004) * 0.012, -0.09, 0.09), damp(10, dt)); vSway[1] = lerp(vSway[1], clamp((pit - vLast[1]) / Math.max(dt, 0.004) * 0.010, -0.07, 0.07), damp(10, dt)); vLast = [yaw, pit]; const isCt = c.hold >= 0 && it && it.k === 'cart';
+      const b = Math.min(1, sp / 4); vm.g.position.set(Math.sin(bobPh) * 0.020 * b - vSway[0], -Math.abs(Math.cos(bobPh)) * 0.022 * b + Math.sin(tnow0 * 1.6) * 0.004 - vSway[1] - (cam.aspect < 1 ? 0.03 : 0), 0); vm.g.rotation.set(isCt ? -pit : vSway[1] * 0.5, -vSway[0] * 0.7, Math.sin(bobPh) * 0.012 * b); vm.a.tick(dt); void vKey; void S;
+    }
+    let vLast = [0, 0];
+
+    /* ----- 빛 배정 ----- */
+    const fwd = new THREE.Vector3(), aimV = new THREE.Vector3(0, 0, 1), tv = new THREE.Vector3(), ts = new THREE.Vector3(); let flash = 0, flashP = null;
+    function lightTick(dt) {
+      const eyeC = meDead() ? specC() : mineC(), s0 = spots[0], lit = eyeC && eyeC.light && D.lightItem(W, eyeC);
+      fwd.set(0, 0, -1).applyQuaternion(cam.quaternion); aimV.lerp(fwd, damp(16, dt)).normalize();   // 손전등은 시선을 조금 늦게 따라옴
+      if (lit) { const pro = lit.k === 'pro', lowB = lit.ch < 20 ? 0.55 + 0.25 * Math.sin(tnow0 * 5) : 1; s0.position.copy(cam.position).add(tv.set(0.14, -0.12, -0.42).applyQuaternion(cam.quaternion)); s0.target.position.copy(cam.position).addScaledVector(aimV, 8); s0.intensity = (pro ? 19 : 10) * lowB; s0.angle = pro ? 0.50 : 0.64; } else s0.intensity = 0;
+      dust.material.uniforms.on.value = lit ? 1 : 0; dust.material.uniforms.c.value.copy(cam.position); dust.material.uniforms.d.value.copy(aimV); dust.material.uniforms.t.value = tnow0;
+      const near = W.chars.filter((c) => c.alive && c.light && c !== eyeC && Math.abs(c.ry - cam.position.y) < 4).map((c) => [Math.hypot(c.x - cam.position.x, c.z - cam.position.z), c]).sort((a, b) => a[0] - b[0]);
+      for (let i = 1; i < spots.length; i++) { const sp = spots[i], cn = cones[i - 1], o = near[i - 1]; if (!o || o[0] > 34) { sp.intensity = 0; cn.visible = false; continue; } const c = o[1], it = D.lightItem(W, c), pro = it && it.k === 'pro', ey = c.ry + (c.cr ? 0.95 : 1.35), cp = Math.cos(c.pit || 0), dx = Math.sin(c.ryaw) * cp, dz = Math.cos(c.ryaw) * cp, dy = Math.sin(c.pit || 0); sp.position.set(c.rx + dx * 0.4, ey, c.rz + dz * 0.4); sp.target.position.set(c.rx + dx * 8, ey + dy * 8, c.rz + dz * 8); sp.intensity = pro ? 17 : 9; sp.angle = pro ? 0.44 : 0.56; const len = pro ? 7 : 4.5, rad = Math.tan(sp.angle * 0.8) * len; cn.visible = true; cn.position.copy(sp.position); cn.scale.set(rad, len, rad); cn.quaternion.setFromUnitVectors(tv.set(0, -1, 0), ts.set(dx, dy, dz).normalize()); cn.material.uniforms.op.value = pro ? 0.10 : 0.07; }
+      // 점광원: 충격봉 번쩍임 → 트럭 등 → 마당 등 → 정문 등
+      const T = W.F.truck, L3 = []; if (flash > 0) { flash -= dt; if (flashP) L3.push([-1, flashP[0], flashP[1], flashP[2], 26 * Math.max(0, flash) / 0.22, 0x9fd0ff]); } const add = (x, y, z, i, col) => L3.push([Math.hypot(x - cam.position.x, z - cam.position.z) + Math.abs(y - cam.position.y), x, y, z, i, col]);
+      if (WX.flash > 0.02 && cam.position.y > -1.5) L3.push([-0.5, T.x + 3, 14, T.z + 2, 900 * WX.flash * WX.flash, 0xc4d8ff]); if (W.alarm && Math.sin(tnow0 * 9) > -0.2) { const q = W.F.sirens[W.alarm.i], n = [[0, 1], [1, 0], [0, -1], [-1, 0]][q.side]; add(q.x + n[0] * 0.5, -q.f * D.FH + 2.5, q.z + n[1] * 0.5, 2.6, 0xe0402a); }
+      if (cam.position.y > -1.5) { add(T.x, 2.35, T.z + 0.8, 3.0, 0xffd9a0); for (const m of W.F.masts || []) add(m[0], 5.2, m[1], 26, 0xffc98a); }
+      L3.sort((a, b) => a[0] - b[0]); pts.forEach((p, i) => { const q = L3[i]; if (!q || q[0] > 40) { p.intensity = 0; return; } p.position.set(q[1], q[2], q[3]); p.intensity = q[4]; p.color.setHex(q[5]); });
+    }
+
+    /* ----- 표시(무전 · 스캔) ----- */
+    const markers = [], texC = {};
+    function markTex(txt, sub, col) { const k = txt + '|' + sub + '|' + col; if (texC[k]) return texC[k]; const c = document.createElement('canvas'); c.width = 256; c.height = 96; const g = c.getContext('2d'); g.textAlign = 'center'; g.lineJoin = 'round'; g.strokeStyle = 'rgba(4,6,6,.9)'; g.lineWidth = 7; g.font = '700 34px "IBM Plex Sans KR",sans-serif'; g.strokeText(txt, 128, 38); g.fillStyle = col; g.fillText(txt, 128, 38); if (sub) { g.font = '500 23px "IBM Plex Sans KR",sans-serif'; g.lineWidth = 6; g.strokeText(sub, 128, 68); g.fillStyle = '#ddd8c8'; g.fillText(sub, 128, 68); } g.fillStyle = col; g.strokeRect(124, 82, 8, 8); g.fillRect(124, 82, 8, 8); const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return (texC[k] = t); }
+    function addMarker(x, y, z, txt, sub, col, life, scan, f, ping) { const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: markTex(txt, sub || '', col), depthTest: false, depthWrite: false, transparent: true, fog: false })); sp.position.set(x, y, z); sp.renderOrder = 20; scene.add(sp); markers.push({ sp, t: life, x, z }); if (ping) { const o = { x, z, f: f || 0, t: life }; map.marks.push(o); } if (markers.length > 60) { const m = markers.shift(); scene.remove(m.sp); m.sp.material.dispose(); } }
+    function markTick(dt) { for (let i = markers.length - 1; i >= 0; i--) { const m = markers[i]; m.t -= dt; if (m.t <= 0) { scene.remove(m.sp); m.sp.material.dispose(); markers.splice(i, 1); continue; } const d = cam.position.distanceTo(m.sp.position), k = clamp(d * 0.17, 0.45, 5) * (cam.aspect < 1 ? 1.25 : 1); m.sp.scale.set(k, k * 0.375, 1); m.sp.material.opacity = Math.min(1, m.t / 0.6); } map.marks = map.marks.filter((q) => (q.t -= dt) > 0); }
+
+    /* ----- 관전 ----- */
+    /* 관제석: 살아 있는 동료 + 전력이 든 구역의 감시 카메라(specS ≥ 100) */
+    let specS = -1, dieT = 0;
+    function specCam() { if (!W || !meDead() || specS < 100 || dieT > 0) return null; const c = D.cams(W.F)[specS - 100]; return c && W.zoneOn[c.z - 1] ? c : (specS = -1, null); }
+    const curF = () => { const q = specCam(); if (q) return q.f; const c = mineC(); return (c && c.alive ? c : specC() || c || {}).f || 0; };
+    function specC() { if (!W || !meDead() || specCam()) return null; let c = W.chars[specS]; if (!c || !c.alive) { c = W.chars.find((q) => q.alive) || null; specS = c ? c.s : -1; } return c; }
+    function cycleSpec(d) { if (!W) return; const a = W.chars.filter((q) => q.alive).map((q) => q.s); D.cams(W.F).forEach((q, i) => { if (W.zoneOn[q.z - 1]) a.push(100 + i); }); if (!a.length) return; const n = a[(a.indexOf(specS) + d + a.length) % a.length]; if (n >= 100) A.click(null, 0.4); specS = n; }
+
+    /* ----- 터치 조작 ----- */
+    const ctlWrap = h('div', { style: { position: 'absolute', inset: '0', pointerEvents: 'none', display: 'none' } });
+    const stick = h('div', { class: 'sv-stick' }, h('i'));
+    const mkBtn = (txt, act, aria) => { const b = h('div', { class: 'sv-ctl', 'data-action': act, 'aria-label': aria || txt, text: txt }); ctlWrap.append(b); return b; };
+    const bE = mkBtn('상호작용', 'use'), bQ = mkBtn('내려놓기', 'drop'), bR = mkBtn('도구', 'tool'), bF = mkBtn('손전등', 'light'), bS = mkBtn('스캔', 'scan'), bC = mkBtn('웅크림', 'crouch'), bV = mkBtn('무전', 'radio'), bM = mkBtn('지도', 'map');
+    ctlWrap.append(stick);
+    wrap.append(ctlWrap);
+    const inp = { jx: 0, jy: 0, stickId: null, sx: 0, sy: 0, crT: false, eHold: false, eT: 0, eFired: false, look: { id: null, x: 0, y: 0 }, run: false };
+    const btnPress = (el, down, up) => {
+      el.addEventListener('pointerdown', (e) => { e.preventDefault(); e.stopPropagation(); A.init(); A.resume(); try { el.setPointerCapture(e.pointerId); } catch (x) {} el.classList.add('on'); down(); api.buzz(8, 'ui'); });
+      const u = () => { el.classList.remove('on'); if (up) up(); };
+      el.addEventListener('pointerup', u); el.addEventListener('pointercancel', u); el.addEventListener('lostpointercapture', u);
+    };
+    btnPress(bE, () => eDown(), () => eUp());
+    btnPress(bQ, () => doDrop());
+    btnPress(bR, () => doTool());
+    btnPress(bF, () => toggleLight());
+    btnPress(bS, () => doScan());
+    btnPress(bC, () => { inp.crT = !inp.crT; });
+    btnPress(bV, () => wheel.open(true));
+    btnPress(bM, () => map.toggle());
+    function layout() {
+      const r = wrap.getBoundingClientRect(); vw = Math.max(1, r.width); vh = Math.max(1, r.height); const port = vh > vw;
+      const k = (L.ui && L.ui.ctlScale ? L.ui.ctlScale() : 1) * clamp(Math.min(vw, vh) / 380, 0.9, 1.15), BIG = Math.round(76 * k), S = Math.max(48, Math.round(54 * k)), m = Math.round(14 * k), g = Math.round(9 * k), sl = hud.slots.getBoundingClientRect().height || 56, base = port ? m + sl + 38 : m;
+      const at = (el, w, right, bottom) => Object.assign(el.style, { width: w + 'px', height: w + 'px', right: right + 'px', bottom: bottom + 'px', top: 'auto' });
+      // 엄지 부채꼴: 상호작용이 가운데, 자주 쓰는 것이 안쪽
+      at(bE, BIG, m + S * 0.55, base + S * 0.62); at(bQ, S, m + S * 0.55 + BIG + g, base); at(bF, S, m + S * 0.55 + BIG + g, base + S + g); at(bR, S, m, base + S * 0.62 + BIG + g); at(bC, S, m + S + g, base + S * 0.62 + BIG + g); at(bS, S, m + S * 0.55 + BIG + g * 2 + S, base + S * 0.5); at(bV, S, m + S * 0.55 + BIG + g * 2 + S, base + S * 1.5 + g);
+      Object.assign(bM.style, { width: '48px', height: '48px', right: port ? '12px' : '64px', top: port ? '64px' : '10px', bottom: 'auto' });
+      hud.log.style.top = port ? '120px' : '64px'; hud.slots.style.left = !port && touch ? '43%' : '50%'; hud.held.style.left = hud.slots.style.left;
+      gfx.size(vw, vh, window.devicePixelRatio || 1); cam.aspect = vw / vh; cam.fov = port ? 82 : 70; cam.updateProjectionMatrix();
+    }
+
+    /* ----- 마우스(가두기) · 터치 끌기 ----- */
+    let yaw = 0, pit = 0, plOn = false;
+    const MSENS = (() => { const v = +D.store.get('sens', 1); return v > 0.2 && v < 5 ? v : 1; })();
+    /* 마우스 시점: 클릭 없이 바로(잠금은 스스로, 안 걸리면 자유 시점 + 가장자리 돌기). 지도 · 멈춤 · 쓰러짐에는 커서를 풀고, 닫으면 스스로 다시 잠근다 */
+    const FL = window.SALVAGE_LOOK({ el: cv, root: wrap,
+      want: () => !touch && !paused && !!st && st.ph === 'shift' && !map.on && !!W && !meDead(),
+      turn: (dx, dy, lk, edge) => {
+        if (wheel.on) { if (!edge) wheel.move(dx, dy); return; }   // 무전 바퀴: 마우스를 민 방향으로 고른다(시점은 멈춤) — 잠금이 없어도 같게
+        const sens = 0.0022 * MSENS; yaw -= dx * sens; pit = clamp(pit - dy * sens, -1.35, 1.35); },
+      onLock: (on, byUser) => { plOn = on;
+        // Esc 등으로 마우스 가두기가 풀리면(로컬) 바로 멈춤 메뉴 — 브라우저가 첫 Esc를 가져가 두 번 눌러야 하던 것
+        if (!on && byUser && st && st.ph === 'shift' && !wheel.on && !map.on) { try { if (api.canPause && api.canPause() && !(api.paused && api.paused())) api.pause(); } catch (e) {} } } });
+    const plExit = () => FL.exit();
+    DBG.view = { get yaw() { return yaw; }, set yaw(v) { yaw = v; }, get pit() { return pit; }, set pit(v) { pit = v; }, entO, crewO, spots, pts, scene, hud, get term() { return term; }, vm: () => vm, once, act: (r) => send(r), st: () => st, put: (s) => api.setState(s), set: (o) => { if (o.keys != null) keysT = o.keys; } }; DBG.fl = () => Object.assign(FL.dbg(), { yaw, pit });
+    function onDown(e) {
+      A.init(); A.resume();
+      if (e.target !== cv && e.target !== wrap && e.target !== hud.hud) return;
+      const r = wrap.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
+      if (e.pointerType === 'mouse') {
+        if (meDead()) { if (e.button === 0) cycleSpec(1); return; }
+        // 시점은 마우스를 움직이기만 하면 돈다(FL) — 누르면 곧바로 도구 쓰기. 창으로 돌아오려고 누른 클릭만 건너뜀
+        if (e.button === 0 && !FL.focusClick() && !wheel.on) doTool();
+        return;
+      }
+      const live = !meDead() && st && st.ph === 'shift';
+      if (live && x < vw * 0.42 && y > vh * 0.3 && inp.stickId == null) {
+        inp.stickId = e.pointerId; inp.sx = x; inp.sy = y; inp.jx = inp.jy = 0;
+        stick.style.display = 'block'; stick.style.left = x + 'px'; stick.style.top = y + 'px'; stick.firstChild.style.transform = '';
+        try { wrap.setPointerCapture(e.pointerId); } catch (x2) {}
+        return;
+      }
+      if (inp.look.id == null) { inp.look.id = e.pointerId; inp.look.x = e.clientX; inp.look.y = e.clientY; inp.look.m = 0; try { wrap.setPointerCapture(e.pointerId); } catch (x2) {} }
+    }
+    function onMove(e) {
+      if (e.pointerId === inp.stickId) {
+        const r = wrap.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
+        let dx = x - inp.sx, dy = y - inp.sy; const d = Math.hypot(dx, dy), mx = 50;
+        if (d > mx) { inp.sx += dx * (1 - mx / d) * 0.5; inp.sy += dy * (1 - mx / d) * 0.5; dx = x - inp.sx; dy = y - inp.sy; }
+        const dd = Math.min(mx, Math.hypot(dx, dy)), a = Math.atan2(dy, dx);
+        inp.jx = Math.cos(a) * dd / mx; inp.jy = -Math.sin(a) * dd / mx;
+        inp.run = d > mx * 1.15;
+        if (dd < 6) inp.jx = inp.jy = 0;
+        stick.style.left = inp.sx + 'px'; stick.style.top = inp.sy + 'px';
+        stick.firstChild.style.transform = 'translate(' + (Math.cos(a) * dd) + 'px,' + (Math.sin(a) * dd) + 'px)';
+        return;
+      }
+      if (e.pointerId === inp.look.id && e.pointerType !== 'mouse') {
+        const dx = e.clientX - inp.look.x, dy = e.clientY - inp.look.y; inp.look.x = e.clientX; inp.look.y = e.clientY; inp.look.m = (inp.look.m || 0) + Math.abs(dx) + Math.abs(dy);
+        const k = 0.005;
+        yaw -= dx * k; pit = clamp(pit - dy * k * 0.85, -1.35, 1.35);
+      }
+    }
+    function onUp(e) {
+      if (e.pointerId === inp.stickId) { inp.stickId = null; inp.jx = inp.jy = 0; inp.run = false; stick.style.display = 'none'; }
+      if (e.pointerId === inp.look.id) { if ((inp.look.m || 0) < 8 && meDead() && e.pointerType !== 'mouse') cycleSpec(1); inp.look.id = null; }
+    }
+    /* 터치 ↔ PC 조작 표시 바꾸기: 갤럭시(S펜)처럼 PC로 잘못 잡힌 폰도 첫 터치에 단추가 나오고, 마우스 가두기·키 안내는 사라진다 */
+    function setTouch(v) { if (touch === v) return; touch = v; if (v) plExit(); else { inp.stickId = null; inp.jx = inp.jy = 0; inp.run = false; stick.style.display = 'none'; } keysT = 0; layout(); }
+    const onAnyPtr = (e) => { if (e.pointerType === 'touch') setTouch(true); else if (e.pointerType === 'mouse' && touch && !D.touchOnly()) setTouch(false); };
+    wrap.addEventListener('pointerdown', onAnyPtr, true);
+    wrap.addEventListener('pointerdown', onDown); wrap.addEventListener('pointermove', onMove); wrap.addEventListener('pointerup', onUp); wrap.addEventListener('pointercancel', onUp);
+    const onWheelEv = (e) => { if (st && st.ph === 'shift' && !map.on) { selSlot(((mineC() ? mineC().sel : 0) + (e.deltaY > 0 ? 1 : 3)) % 4); e.preventDefault(); } };
+    wrap.addEventListener('wheel', onWheelEv, { passive: false });
+    const offs = [];
+    offs.push(api.input.on((type, id) => {
+      if (type === 'down') { A.init(); A.resume(); if (touch && !D.touchOnly()) setTouch(false); }
+      if (id === 'use') { if (type === 'down') eDown(); else eUp(); return; }
+      if (id === 'radio') { if (type === 'down') wheel.open(false); else if (wheel.on && !wheel.sticky) wheel.close(true); return; }
+      if (type !== 'down') return;
+      if (wheel.on && /^s[1-4]$/.test(id)) { return; }
+      switch (id) {
+        case 'drop': doDrop(); break;
+        case 'tool': doTool(); break;
+        case 'light': toggleLight(); break;
+        case 'scan': doScan(); break;
+        case 'ping': doPing(); break;
+        case 'map': map.toggle(); break;
+        case 'next': if (meDead()) cycleSpec(1); else selSlot(((mineC() ? mineC().sel : 0) + 1) % 4); break;
+        case 's1': selSlot(0); break; case 's2': selSlot(1); break; case 's3': selSlot(2); break; case 's4': selSlot(3); break;
+      }
+    }));
+
+    /* ----- 내 행동 ----- */
+    let rqSeq = 1, outbox = [];
+    function send(rq) {
+      const s = mySeat(); if (s < 0 || !W) return;
+      if (isHost()) D.act(W, s, rq);
+      else { outbox.push([rqSeq++, W.t].concat(rq)); if (outbox.length > 16) outbox.shift(); pubT = 0; }
+    }
+    let selLocalT = 0, lightLocalT = 0;
+    function selSlot(i) { const c = mineC(); if (!c || !c.alive || c.hold >= 0) return; c.sel = i; selLocalT = 0.8; send(['sel', i]); A.click(null, 0.25); }
+    function toggleLight() {
+      const c = mineC(); if (!c || !c.alive) return;
+      if (!c.light && !D.lightItem(W, c)) { note('손전등 없음 · 배터리 없음', 'bad'); return; }
+      c.light = c.light ? 0 : 1; lightLocalT = 0.8; send(['light', c.light]); A.click(null, 0.6);
+    }
+    function doDrop() {
+      const c = mineC(); if (!c || !c.alive || !st || st.ph !== 'shift') return;
+      if (c.hold >= 0 || c.help >= 0 || D.selItem(W, c)) vDo('v_throw'); send(['drop']);
+    }
+    function doTool() {
+      const c = mineC(); if (!c || !c.alive || c.hold >= 0) return;
+      const it = D.selItem(W, c); if (!it) return;
+      if (it.k === 'ladder' && ctxT && ctxT.k === 'hole0') { send(['use']); return; }
+      if (it.k === 'hack') { if (ctxT && ctxT.k === 'door' && W.doors[ctxT.d].lock) send(['use']); else note('잠긴 문 앞에서 사용', ''); return; }
+      if (it.k === 'shovel' || it.k === 'stun') { if ((c.vcd || 0) > tnow0) return; c.vcd = tnow0 + (it.k === 'shovel' ? 0.75 : 1.2); if (it.k === 'stun' && it.ch <= 0) { note('충전 없음', 'bad'); return; } send(['use', yaw]); vDo(it.k === 'shovel' ? 'v_swing' : 'v_zap'); if (it.k === 'shovel') A.play('swing', null, 0.7); return; }
+      if (it.k === 'scan') { doScan(); return; }
+      if (it.k === 'flash' || it.k === 'pro') { toggleLight(); return; }
+      if (it.k === 'walkie') { wheel.open(true); return; }
+    }
+    function eDown() {
+      inp.eHold = true; inp.eT = 0; inp.eFired = false;
+      if (meDead() || !st || st.ph !== 'shift') return;
+      if (ctxT && ctxT.hold) { if (ctxT.k === 'pick') A.play('gear', null, 0.4); return; }   // 길게 누르는 것(레버)
+      fireCtx();
+    }
+    function eUp() { inp.eHold = false; inp.eT = 0; }
+    function fireCtx() {
+      if (!ctxT) return;
+      inp.eFired = true;
+      switch (ctxT.k) {
+        case 'pick': send(['pick', ctxT.i]); vDo('v_pick'); break;
+        case 'help': send(['help', ctxT.i]); break;
+        case 'unhelp': send(['unhelp']); break;
+        case 'door': send(['door', ctxT.d]); if (!W.doors[ctxT.d].lock) vDo('v_use'); else { A.play('metal', null, 0.35, 1.3); note('잠긴 문 · 도어 해킹기 필요'); } break;
+        case 'climb': send(['climb', ctxT.h]); break;
+        case 'load': send(['load']); break;
+        case 'zone': send(['zone', ctxT.z]); vDo('v_use'); break;
+        case 'lift': send(['lift', 1]); vDo('v_use'); break;
+        case 'alarm': send(['alarm']); vDo('v_use'); break;
+        case 'lever': {
+          const outside = W.chars.filter((c) => c.alive && !D.inTruck(W.F, c.x, c.z, c.f)).length;
+          if (outside && !(leverArm > 0)) { leverArm = 4; note('밖에 ' + outside + '명 · 다시 길게 누르면 출발', 'bad'); }
+          else { send(['depart']); leverArm = 0; }
+          break;
+        }
+      }
+    }
+    let leverArm = 0;
+    let scanCD = 0;
+    function doScan() {
+      const c = mineC(); if (!c || !c.alive || !W || W.t < 0 || scanCD > 0) return;
+      scanCD = 2.6; A.scan(); vDo('v_use');
+      const big = !!D.hasTool(W, c, 'scan'), rng = big ? 30 : 14;
+      let n = 0, sum = 0;
+      for (const it of W.items) {
+        if (!it || it.gone || it.by >= 0 || !D.SCRAP[it.k] || it.f !== c.f) continue;
+        const d = Math.hypot(it.x - c.x, it.z - c.z); if (d > rng) continue;
+        it.known = 1; addMarker(it.x, it.y + 0.45, it.z, String(it.v), D.SCRAP[it.k][0], '#d8c58e', 3.2); n++; sum += it.v;
+      }
+      if (big) for (const e of W.ents) {
+        if (!e.alive || e.f !== c.f) continue;
+        const d = Math.hypot(e.x - c.x, e.z - c.z); if (d > rng) continue;
+        addMarker(e.x, (e.y || 0) + 1.6, e.z, e.k === 'echo' ? '신호 불일치' : '개체 반응', e.k === 'echo' ? '' : D.ENT[e.k][0], '#d98a74', 3.2);
+      }
+      note(n ? '고철 반응 ' + n + ' · 합계 ' + sum : '반응 없음');
+    }
+    function doPing() {
+      const c = mineC(); if (!c || !W) return;
+      const p = aimPoint(); if (!c.alive && !specCam()) return;
+      send(['ping', p[0], p[1], p[2], curF()]);
+    }
+    function aimPoint() {   // 바라보는 곳(벽까지, 최대 12m)
+      const c = mineC(), F = W.F;
+      const qc = specCam(), yaw_ = qc ? cam.rotation.y - Math.PI : yaw, pit_ = qc ? cam.rotation.x : pit, dx = Math.sin(yaw_) * Math.cos(pit_), dz = Math.cos(yaw_) * Math.cos(pit_), dy = Math.sin(pit_);
+      let x = cam.position.x, y = cam.position.y, z = cam.position.z, f = qc ? qc.f : c ? c.f : 0;
+      for (let i = 0; i < 48; i++) {
+        const nx = x + dx * 0.25, ny = y + dy * 0.25, nz = z + dz * 0.25;
+        if (!D.los(W, f, x, z, nx, nz)) break;
+        const gy = D.groundY(F, nx, nz, f);
+        if (ny < gy + 0.05 || ny > -f * D.FH + D.CEIL - 0.05) break;
+        x = nx; y = ny; z = nz;
+      }
+      return [x, y, z];
+    }
+
+    const onKeyAny = (e) => {   // 바퀴가 열려 있을 때 숫자 1~8로 고르기
+      if (!wheel.on) return;
+      const n = /^Digit([1-8])$/.exec(e.code); if (n) { e.preventDefault(); wheel.sel = +n[1] - 1; wheel.close(true); }
+      if (e.code === 'Escape') { e.preventDefault(); wheel.close(false); }
+    };
+    window.addEventListener('keydown', onKeyAny, true);
+
+    /* ----- 상호작용 대상(문맥) ----- */
+    let ctxT = null;
+    function ctxTick() {
+      ctxT = null;
+      const c = mineC(); if (!c || !c.alive || !W || W.t < 0 || st.ph !== 'shift') return;
+      const F = W.F, ex = cam.position.x, ey = cam.position.y, ez = cam.position.z;
+      const dx = Math.sin(yaw) * Math.cos(pit), dz = Math.cos(yaw) * Math.cos(pit), dy = Math.sin(pit);
+      const ang = (x, y, z) => { const vx = x - ex, vy = y - ey, vz = z - ez, l = Math.hypot(vx, vy, vz) || 1; return Math.acos(clamp((vx * dx + vy * dy + vz * dz) / l, -1, 1)); };
+      const inT = D.inTruck(F, c.x, c.z, c.f);
+      if (c.help >= 0) { ctxT = { k: 'unhelp', t: '<b>[E]</b> 같이 들기 그만' }; return; }
+      // 레버
+      { const T = F.truck, p = [T.x, T.bedY + 1.25, T.z - 1.35]; if (inT && Math.hypot(p[0] - c.x, p[2] - c.z) < 1.7 && ang(p[0], p[1], p[2]) < 0.6) { ctxT = { k: 'lever', hold: 1, t: '<b>[E 길게]</b> 운전석에 출발 신호' + (W.t / W.T < 0.5 ? ' · 이른 출발' : '') + '<span class="bar"><i style="width:' + Math.round(clamp(inp.eT / 1.2, 0, 1) * 100) + '%"></i></span>' }; return; } }
+      const myCart = D.cartOf(W, c), cartN = myCart ? D.cartItems(W, myCart).length : 0, cr = (sel) => { const it = c.hold >= 0 ? W.items[c.hold] : D.selItem(W, c); return it && (D.SCRAP[it.k] || it.k === 'tag') ? it : null; };
+      // 배전반 · 승강기 · 사이렌
+      if (F.panel && F.panel.f === c.f && Math.hypot(F.panel.x - c.x, F.panel.z - c.z) < 2.4) {
+        const P = F.panel, ya = [0, Math.PI / 2, Math.PI, -Math.PI / 2][P.side], cs = Math.cos(ya), sn = Math.sin(ya); let bz = 0, ba = 0.42; for (let k = 0; k < F.zones.length; k++) { const lx = (-2.2 + 5.8 * k) / 16, a = ang(P.x + lx * cs + sn * 0.1, -P.f * D.FH + 1.15, P.z - lx * sn + cs * 0.1); if (a < ba) { ba = a; bz = k + 1; } }
+        if (bz) { const on = W.zoneOn[bz - 1], n = W.pw.on.length, cap = D.zoneCap(W), drop = !on && n >= cap ? ' · ' + F.zones[W.pw.on[0] - 1].nm + ' 꺼짐' : ''; ctxT = { k: 'zone', z: bz, t: '<b>[E]</b> ' + F.zones[bz - 1].nm + ' 전력 ' + (on ? '내리기' : '올리기') + ' · ' + n + ' / ' + cap + drop + (W.tv.leak > W.t ? ' · 누전 주의' : '') }; return; }
+      }
+      if (W.alarm && W.alarm.f === c.f && Math.hypot(W.alarm.x - c.x, W.alarm.z - c.z) < 2.3) { ctxT = { k: 'alarm', t: '<b>[E]</b> 사이렌 끄기' }; return; }
+      if (F.lift) {
+        const L2 = F.lift, d = Math.hypot(L2.x - c.x, L2.z - c.z), fr = D.liftFront(F, 0.7), it = cr(), here = W.lift.f === c.f && !(W.lift.mv > 0);
+        if (d < 2.2 && Math.min(ang(fr[0], c.y + 1.2, fr[1]), ang(L2.x, c.y + 1.3, L2.z)) < 0.5) {
+          const pw = D.liftPower(W), nL = D.liftItems(W).length;
+          if (W.lift.mv > 0) { ctxT = { k: 'none', t: '승강기 이동 중' }; return; }
+          if (it && here && nL < 3) { ctxT = { k: 'lift', t: '<b>[E]</b> 승강기에 올리기 · ' + itemName(it.k) }; return; }
+          if (!(here && nL && c.hold < 0 && pit < -0.35)) { ctxT = pw ? { k: 'lift', t: '<b>[E]</b> ' + (here ? (c.f ? '위층으로' : '아래층으로') + ' 보내기' + (nL ? ' · 짐 ' + nL : '') : '승강기 부르기') } : { k: 'none', t: '승강기 전력 없음 · 이 구역 전력 필요' }; return; }
+        }
+      }
+      if (inT && ((c.hold >= 0 && (!myCart || cartN)) || c.inv.some((id) => id >= 0 && (D.SCRAP[W.items[id].k] || W.items[id].k === 'tag')))) { ctxT = { k: 'load', t: '<b>[E]</b> 고철 모두 싣기 · <b>[Q]</b> 든 것만' }; }
+      // 고철 · 장비
+      // 줍기 범위: 시선과의 각도(PC 0.5 · 터치 0.8 rad) — 발밑 물건을 보려고 고개를 많이 숙이지 않아도 되게
+      let best = null, bs = touch ? 0.8 : 0.5;
+      if (c.hold < 0 || myCart) for (const it of W.items) {
+        if (!it || it.gone || it.f !== c.f || (it.in >= 0 && (!W.items[it.in] || W.items[it.in].by >= 0)) || (it.lf && W.lift.mv > 0) || (myCart && it.k === 'cart')) continue;
+        const d = Math.hypot(it.x - c.x, it.z - c.z); if (d > 2.3) continue;
+        if (it.by >= 0) {
+          const S = D.SCRAP[it.k];
+          if (S && S[4] === 2 && it.by !== c.s && it.h2 < 0 && c.hold < 0) { const lead = W.chars[it.by]; const a = ang(lead.x, lead.y + 0.9, lead.z); if (a < 0.7) { ctxT = { k: 'help', i: it.i, t: '<b>[E]</b> 같이 들기 · ' + S[0] }; return; } }
+          continue;
+        }
+        const a = it.k === 'cart' ? ang(it.x - Math.sin(it.yaw || 0) * 0.45, it.y + 0.85, it.z - Math.cos(it.yaw || 0) * 0.45) : ang(it.x, it.y + 0.15, it.z) - (d < 1 ? 0.15 : 0);
+        if (a < bs) { bs = a; best = it; }
+      }
+      if (best) {
+        const S = D.SCRAP[best.k];
+        if (myCart) { const need = D.slotsOf(best), used = D.cartUsed(W, myCart), big = S && S[4] === 2; ctxT = used + need > 4 ? { k: 'none', t: '손수레 가득 · ' + itemName(best.k) } : { k: 'pick', i: best.i, hold: big ? 1 : 0, t: '<b>[E' + (big ? ' 길게' : '') + ']</b> 손수레에 싣기 · ' + itemName(best.k) + ' · ' + used + ' / 4' + (big ? '<span class="bar"><i style="width:' + Math.round(clamp(inp.eT / 1.2, 0, 1) * 100) + '%"></i></span>' : '') }; return; }
+        if (best.k === 'cart') { const it = cr(), n = D.cartUsed(W, best); ctxT = { k: 'pick', i: best.i, t: '<b>[E]</b> 손수레 밀기 · ' + n + ' / 4' + (it && n < 4 ? ' · <b>[Q]</b> ' + itemName(it.k) + ' 싣기' : '') }; return; }
+        const full = !(S && S[4]) && !c.inv.some((x) => x < 0);
+        ctxT = full ? { k: 'none', t: '인벤토리 가득 · ' + itemName(best.k) } : { k: 'pick', i: best.i, t: '<b>[E]</b> ' + itemName(best.k) + (S ? ' · ' + S[3] + 'kg' + (S[4] === 2 ? ' · 둘이 들 것' : S[4] ? ' · 두 손' : '') + (best.c < 1 ? ' · 상태 ' + Math.round(best.c * 100) + '%' : '') : best.k === 'tag' ? ' · ' + nm(best.ch) : ' · 장비') };
+        return;
+      }
+      if (ctxT) return;
+      if (c.hold >= 0 && !myCart) { const ct = W.items.find((q) => q && q.k === 'cart' && !q.gone && q.by < 0 && q.f === c.f && Math.hypot(q.x - c.x, q.z - c.z) < 1.6 && Math.abs(ad(Math.atan2(q.x - c.x, q.z - c.z), yaw)) < 0.9); if (ct) { ctxT = { k: 'none', t: D.cartUsed(W, ct) + D.slotsOf(W.items[c.hold]) > 4 ? '손수레 가득' : '<b>[Q]</b> 손수레에 싣기' }; return; } }
+      { const h2 = !myCart && cr() && D.holeNear(W, c), sel = D.selItem(W, c); if (h2 && !(sel && sel.k === 'ladder')) { const mate = W.chars.some((o) => o !== c && o.alive && o.f === 1 && Math.hypot(o.x - h2.x, o.z - h2.z) < 2.6 && o.hold < 0 && o.help < 0); ctxT = { k: 'none', t: '<b>[Q]</b> 아래층으로 던지기 · ' + (mate ? '밑에서 받음' : '크게 상함') }; return; } }
+      // 문
+      let bd = null, bdd = 2.4;
+      for (const d of W.doors) { if (d.f !== c.f) continue; const q = Math.hypot(d.x - c.x, d.z - c.z); if (q < bdd && ang(d.x, -d.f * D.FH + 1.2, d.z) < 0.75) { bdd = q; bd = d; } }
+      if (bd) {
+        const sel = D.selItem(W, c);
+        if (bd.lock) ctxT = { k: 'door', d: bd.id, t: sel && sel.k === 'hack' ? (c.hackT > 0 ? '해제 중' + '<span class="bar"><i style="width:' + Math.round((1 - c.hackT / 3) * 100) + '%"></i></span>' : '<b>[R]</b> 해킹기 사용 · 잠긴 문') : bd.el && W.zoneOn[bd.el - 1] ? '전자 잠금 · 해킹기 또는 ' + F.zones[bd.el - 1].nm + ' 전력 내리기' : bd.tl ? '잠금 오류 · 곧 풀림' : '잠긴 문 · 도어 해킹기 필요' };
+        else ctxT = { k: 'door', d: bd.id, t: '<b>[E]</b> 문 ' + (bd.open ? '닫기' : '열기') };
+        return;
+      }
+      // 구멍
+      for (const hh of W.holes) {
+        const q = Math.hypot(hh.x - c.x, hh.z - c.z);
+        if (c.f === 1 && hh.lad && q < 1.8) { ctxT = { k: 'climb', h: hh.id, t: '<b>[E]</b> 사다리 오르기' }; return; }
+        if (c.f === 0 && q < 2.2) { const sel = D.selItem(W, c); ctxT = sel && sel.k === 'ladder' && !hh.lad ? { k: 'hole0', h: hh.id, t: '<b>[R]</b> 사다리 설치' } : { k: 'none', t: hh.lad ? '사다리 설치됨' : '무너진 바닥 · 아래층으로 떨어짐' }; return; }
+      }
+    }
+
+    /* ----- 입력 읽기 ----- */
+    function readInput(dt) {
+      const ax = api.input.axis('lookL', 'lookR'), ay = api.input.axis('lookU', 'lookD');
+      if (ax || ay) { yaw -= ax * 2.6 * dt; pit = clamp(pit - ay * 2.0 * dt, -1.35, 1.35); }
+      let ix = api.input.axis('left', 'right') + inp.jx, iy = api.input.axis('down', 'up') + inp.jy;
+      const m = Math.hypot(ix, iy); if (m > 1) { ix /= m; iy /= m; }
+      if (wheel.on || map.on) { ix = iy = 0; }
+      const fx = Math.sin(yaw), fz = Math.cos(yaw);
+      return { mx: fx * iy - fz * ix, mz: fz * iy + fx * ix, run: api.input.held('run') || inp.run ? 1 : 0, cr: api.input.held('crouch') || inp.crT ? 1 : 0, yaw, pit };
+    }
+
+    /* ======================= 온라인 ======================= */
+    let pubT = 0;
+    const lastRq = {};
+    let lastEv = 0;
+    function applyChar(c, a, own) {   // 호스트 판정 값
+      if (!c || !Array.isArray(a)) return;
+      c.hp = a[0]; const wasAlive = c.alive; c.alive = a[1];
+      const inv = String(a[2]).split('.').map(Number); if (inv.length === 4) c.inv = inv;
+      c.hold = a[3]; if (!own || selLocalT <= 0) c.sel = a[4]; c.grab = a[5]; c.help = a[6];
+      if (!own || lightLocalT <= 0) { if (!own) c.light = a[7]; else if (!a[7] && c.light && !D.lightItem(W, c)) c.light = 0; }
+      c.hackT = (a[8] || 0) / 10;
+      if (wasAlive && !c.alive) c.light = 0;
+    }
+    function pollNet(dt) {
+      if (!api.online) return;
+      let rem = null, hs = null;
+      try { rem = api.net.remote(); } catch (e) {}
+      if (!api.isHost) { try { hs = api.net.hostState(); } catch (e) {} }
+      if (rem) for (const k in rem) {
+        const o = rem[k]; if (!o) continue;
+        if (o.k === key() && W && Array.isArray(o.p)) {
+          const s = +o.s; const c = W.chars[s];
+          if (c && !controlledHere(s)) {
+            const p = o.p; c.nx = p[0] / 100; c.nz = p[1] / 100; c.ny = p[2] / 100; c.yaw = p[3] / 100; c.pit = p[4] / 100; c.f = p[5]; c.run = p[6] & 1 ? 1 : 0; c.cr = p[6] & 2 ? 1 : 0; c.vx = p[7] / 10; c.vz = p[8] / 10;
+            if (api.isHost && c.pf === 0 && c.f === 1 && W.holes.some((q) => Math.hypot(q.x - c.nx, q.z - c.nz) < 1.6)) D.fallHurt(W, c); if (api.isHost && p[6] & 16) c.bump = 1;
+            if (api.isHost) { if (lightLocalHost(c, p[6] & 4)) {} }
+            else c.light = p[6] & 4 ? 1 : 0;
+            if (c.x == null || Math.hypot(c.nx - c.x, c.nz - c.z) > 4 || c.f !== c.pf) { c.x = c.nx; c.z = c.nz; c.y = c.ny; }
+            c.pf = c.f; c.net = 1;
+          }
+          if (api.isHost && Array.isArray(o.rq)) for (const q of o.rq) { if (!Array.isArray(q) || q[0] <= (lastRq[s] || 0)) continue; lastRq[s] = q[0]; if (st.ph === 'shift') D.act(W, s, q.slice(2)); }
+        }
+        if (api.isHost && o.k === 'dp' + (st ? st.rid : 0) && Array.isArray(o.rq) && st && st.ph === 'depot') {
+          const s = +o.s;
+          for (const q of o.rq) { if (!Array.isArray(q) || q[0] <= (lastRq['d' + s] || 0)) continue; lastRq['d' + s] = q[0]; const s2 = D.depotAct(st, s, q.slice(1)); if (s2) { st = s2; api.setState(st); } }
+        }
+      }
+      if (hs && W && hs.k === key()) {
+        if (hs.b) for (const s in hs.b) { const c = W.chars[+s]; if (!c || controlledHere(+s)) continue; const p = hs.b[s]; c.nx = p[0] / 100; c.nz = p[1] / 100; c.ny = p[2] / 100; c.yaw = p[3] / 100; c.pit = p[4] / 100; c.f = p[5]; c.cr = p[6] & 2 ? 1 : 0; c.light = p[6] & 4 ? 1 : 0; c.vx = p[7] / 10; c.vz = p[8] / 10; if (Math.hypot(c.nx - c.x, c.nz - c.z) > 4 || c.f !== c.pf) { c.x = c.nx; c.z = c.nz; c.y = c.ny; } c.pf = c.f; c.net = 1; }
+        if (hs.c) for (const s in hs.c) applyChar(W.chars[+s], hs.c[s], +s === mySeat());
+        D.unpackOps(W, hs.o); D.unpackItems(W, hs.i); D.unpackEnts(W, hs.e); D.unpackDoors(W, hs.d);
+        if (typeof hs.h === 'string') for (let i = 0; i < hs.h.length && i < W.holes.length; i++) W.holes[i].lad = +hs.h[i];
+        if (Array.isArray(hs.ev)) for (const e of hs.ev) if (e && e.id > lastEv) { lastEv = e.id; onEvent(e); }
+        if (typeof hs.t === 'number') { if (Math.abs(hs.t - W.t) > 1) W.t = hs.t; else W.t += (hs.t - W.t) * 0.1; }
+      }
+      void dt;
+    }
+    function lightLocalHost(c, on) { const want = on ? 1 : 0; if (want && !D.lightItem(W, c)) { c.light = 0; return false; } c.light = want; return true; }
+    function smoothRemote(dt) {
+      const k = 1 - Math.exp(-dt * 12);
+      for (const c of W.chars) {
+        if (!c.net || controlledHere(c.s)) continue;
+        const age = 0.05, tx = c.nx + (c.vx || 0) * age, tz = c.nz + (c.vz || 0) * age;
+        c.x += (tx - c.x) * k; c.z += (tz - c.z) * k; c.y += (c.ny - c.y) * k;
+        if (api.isHost) remoteSteps(c, dt);
+      }
+    }
+    function remoteSteps(c, dt) {   // 호스트: 손님 발소리를 청음자에게
+      if (!c.alive) return;
+      const sp = Math.hypot(c.vx || 0, c.vz || 0);
+      c.stepT = (c.stepT || 0) - dt * sp;
+      if (c.stepT <= 0 && sp > 0.4) { c.stepT = c.run ? 1.6 : 1.3; if (!c.cr) D.addNoise(W, c.x, c.z, c.f, c.run ? 10 : c.kg > 30 ? 5 : 3, c.s); }
+    }
+    function publish(dt) {
+      if (!api.online) return;
+      pubT -= dt; if (pubT > 0) return; pubT = 1 / 15;
+      const s = mySeat();
+      try {
+        if (st && st.ph === 'depot') { if (s >= 0 && depotOut.length) api.net.publish({ k: 'dp' + st.rid, s, rq: depotOut.slice(-8) }); }
+        else if (W && s >= 0 && !api.isHost) { const c = W.chars[s]; outbox = outbox.filter((q) => W.t - q[1] < 2.5); api.net.publish({ k: key(), s, p: D.packPos(c), rq: outbox }); c.bump = 0; }
+        else if (W && s >= 0 && api.isHost) { api.net.publish({ k: key(), s, p: D.packPos(W.chars[s]) }); }
+        if (api.isHost && W && st && st.ph === 'shift') {
+          const b = {}; for (const c of W.chars) if (c.s !== s && controlledHere(c.s)) b[c.s] = D.packPos(c);
+          const ev = W.ev.filter((e) => W.t - e.t < 2.5).map((e) => { const o = Object.assign({}, e); return o; });
+          api.net.hostSend({ k: key(), t: Math.round(W.t * 100) / 100, b, c: D.packChars(W), i: D.packItems(W), e: D.packEnts(W), d: D.packDoors(W), o: D.packOps(W), h: W.holes.map((x) => x.lad).join(''), ev });
+        }
+      } catch (e) {}
+    }
+
+    /* ======================= 사건 ======================= */
+    const occOf = (x, z, f) => { const c = cam.position; const myF = curF(); if (f !== myF) return 0.85; return D.los(W, f, c.x, c.z, x, z) ? 0 : 0.55; };
+    const posY = (f, y) => (y != null ? y : -f * D.FH + 1);
+    function audible(e) {   // 무전 · 근거리 문장을 내가 받는가
+      const me = mineC();
+      if (!me || !me.alive) return true;
+      if (e.ch === 2) return true;
+      if (e.s === me.s) return true;
+      if (e.ch === 1) { if (!D.hasTool(W, me, 'walkie')) return false; const sp = W.chars[e.s]; if (st.upg && st.upg.ant) return true; return !sp || Math.hypot(sp.x - me.x, sp.z - me.z) + Math.abs(sp.f - me.f) * 20 < 70; }
+      return me.f === e.f && Math.hypot(e.x - me.x, e.z - me.z) < 14;
+    }
+    function onEvent(e) {
+      const me = mineC(), myS = mySeat();
+      switch (e.k) {
+        case 'chat': case 'ping': {
+          if (!audible(e)) return;
+          const who = nm(e.s);
+          if (e.k === 'chat') {
+            const tag = e.ch === 2 ? '[잡음] ' : e.ch === 1 ? '[무전] ' : '[근거리] ';
+            let dir = '';
+            if (e.ch === 0 && me && me.alive && e.s !== myS) { const a = ad(Math.atan2(e.x - me.x, e.z - me.z), yaw); dir = ' (' + (Math.abs(a) < 0.6 ? '앞' : Math.abs(a) > 2.5 ? '뒤' : a > 0 ? '왼쪽' : '오른쪽') + ')'; }
+            logLine(tag + who + ': ' + D.PHRASE[e.p] + dir, e.ch === 2 ? 'd' : e.ch === 1 ? 'r' : 'p');
+            if (e.ch === 1) A.radio(0.8); else if (e.ch === 2) A.noise(0.3, 0.05, 1200, 800, null, 0, 'bandpass', 1);
+            else A.click(null, 0.2);
+          } else logLine((e.ch === 2 ? '[관제] ' : e.ch ? '[무전] ' : '[근거리] ') + who + ': 표시', e.ch ? 'r' : 'p');
+          if (e.px != null) { addMarker(e.px, (e.py != null ? e.py : -e.pf * D.FH) + 0.5, e.pz, who, e.k === 'chat' ? D.PHRASE[e.p] : '', '#e0c27c', 12, false, e.pf, true); if (map.on) map.draw(); }
+          return;
+        }
+        case 'door': { const d = W.doors[e.d]; if (!d) return; const p = [d.x, -d.f * D.FH + 1.2, d.z]; if (e.br) { A.thud(p, 1, occOf(d.x, d.z, d.f)); A.play('metal', p, 1, 0.6, occOf(d.x, d.z, d.f)); } else { A.play(e.o ? 'creak' : 'door', p, 0.7, e.e ? 0.8 : 1, occOf(d.x, d.z, d.f)); } if (e.hk && me && e.d != null) note('잠금 해제'); return; }
+        case 'bang': { const d = W.doors[e.d]; if (!d) return; d.hitT = 0.3; entDo('slow', d.x, d.z, 'attack'); burst('dust', d.x, -d.f * D.FH + 1.4, d.z, 10); A.thud([d.x, -d.f * D.FH + 1.2, d.z], 1, occOf(d.x, d.z, d.f)); return; }
+        case 'zone': { const P = W.F.panel; if (!P) return; const z = W.F.zones[e.z - 1]; A.play('metal', [P.x, -P.f * D.FH + 1.2, P.z], 0.8, e.o ? 1.2 : 0.7, occOf(P.x, P.z, P.f)); A.tone('sine', e.o ? 60 : 110, e.o ? 118 : 42, 0.5, 0.10); if (z && e.why !== 'out') logLine('[시설] ' + z.nm + (e.o ? ' 전력 켜짐' : e.s < 0 ? (e.why === 'cap' ? ' 과부하로 차단' : ' 차단기 내려감') : ' 전력 꺼짐'), e.o ? 's' : 'd'); if (map.on) map.draw(); return; }
+        case 'unl': { const d = W.doors[e.d]; if (d) A.play('metal', [d.x, -d.f * D.FH + 1.2, d.z], 0.6, 1.5, occOf(d.x, d.z, d.f)); return; }
+        case 'dmg': { if (e.b) A.play('gear', [e.x, posY(e.f, e.y), e.z], 0.7, 1.7, occOf(e.x, e.z, e.f)); const it = W.items[e.it]; if (it && me && me.alive && me.f === e.f && Math.hypot(e.x - me.x, e.z - me.z) < 4) note(itemName(it.k) + ' 상태 ' + e.p + '%', 'bad'); return; }
+        case 'down': { A.thud([e.x, -D.FH, e.z], e.m >= 0 ? 0.4 : 1, occOf(e.x, e.z, 1)); burst('dust', e.x, -D.FH + 0.05, e.z, 10); if (e.m === myS) note('떨어지는 짐을 받음', 'good'); return; }
+        case 'cput': { const c = W.chars[e.s]; if (c) A.play('gear', [c.x, c.y + 0.5, c.z], 0.5, 0.8); return; }
+        case 'lift': { const q = W.F.lift, p = [q.x, -e.f * D.FH + 1, q.z]; if (e.o) { A.play('metal', p, 0.8, 0.5); A.tone('sawtooth', 48, 56, 4.6, 0.05, p); } else A.thud(p, 0.8, occOf(q.x, q.z, e.f)); return; }
+        case 'nopw': if (e.s === myS) note('승강기 전력 없음', 'bad'); return;
+        case 'spark': { burst('spark', e.x, posY(e.f), e.z, 20); A.play('zap', [e.x, posY(e.f), e.z], 0.7); return; }
+        case 'alarm': { if (!e.o) logLine('[시설] 사이렌 멈춤' + (e.s >= 0 ? ' · ' + nm(e.s) : ''), 'd'); return; }
+        case 'rushok': logLine('[본사] 급한 주문 확인 · ' + itemName(e.it) + ' ' + e.v, 's'); return;
+        case 'resc': { if (e.o) { if (me && e.s === myS) { me.x = e.x; me.z = e.z; me.f = 0; me.y = W.F.truck.bedY; me.alive = 1; } specS = -1; dieT = 0; note('긴급 회수 · 이번 교대 한 번뿐', 'bad'); if (crewO[e.s]) { crewO[e.s].die = 0; crewO[e.s].cur = ''; } } else logLine('[본사] 긴급 회수 요청 접수', 's'); return; }
+        case 'ev': {
+          const E = D.EVT[e.n]; if (!E) return; if (e.T) W.T = e.T; if (e.dur && !isHost()) W.tv[e.n] = W.t + e.dur; const tx = e.n === 'rush' ? itemName(e.it) + ' · 120초 안에 실으면 값 +60%' : e.n === 'lock' ? W.F.zones[e.z - 1].nm + '의 닫힌 문이 40초 동안 잠김' : E[1];
+          hud.notice(E[0], tx, e.n === 'extra' || e.n === 'cache' || e.n === 'lost' || e.n === 'rush' || e.n === 'surge' ? '' : 'w'); logLine('[본사] ' + E[0], 's'); A.radio(0.7); if (e.px != null) addMarker(e.px, -e.pf * D.FH + 1, e.pz, e.n === 'alarm' ? '사이렌' : e.n === 'lost' ? '인식표 신호' : '두고 간 짐', e.pf ? '지하층' : '지상층', '#e0c27c', e.n === 'alarm' ? 30 : 45, false, e.pf, true);
+          if (e.n === 'vent' && e.x != null) A.play('creak', [e.x, -e.f * D.FH + 2.5, e.z2], 1, 0.5, occOf(e.x, e.z2, e.f)); if (e.n === 'out') { A.play('metal', null, 0.6, 0.5); A.tone('sine', 120, 30, 1.2, 0.14); } if (map.on) map.draw(); return;
+        }
+        case 'load': { const T2 = W.F.truck; A.play('metal', [T2.x, 1, T2.z + 1], 0.6); if (e.s === myS) note(e.it === 'tag' ? '인식표 회수 · 벌금 면제' : '적재 · ' + itemName(e.it) + ' ' + e.v, 'good'); return; }
+        case 'drop': { const kg = e.kg || 3; burst('dust', e.x, posY(e.f, e.y) + 0.05, e.z, kg >= 6 ? 12 : 5); if (crewO[e.s]) once(crewO[e.s], 'throw', 'upper'); A.play(kg >= 6 ? 'metal' : 'gear', [e.x, posY(e.f, e.y), e.z], kg >= 15 ? 1 : 0.55, kg >= 15 ? 0.7 : 1, occOf(e.x, e.z, e.f)); return; }
+        case 'pick': { const c = W.chars[e.s]; if (c && crewO[e.s]) once(crewO[e.s], 'use', 'upper'); if (c) A.play('gear', [c.x, c.y + 1, c.z], 0.45); return; }
+        case 'swing': { const c = W.chars[e.s]; if (c && e.s !== myS) A.play('swing', [c.x, c.y + 1.2, c.z], 0.6); if (crewO[e.s]) once(crewO[e.s], 'swing', 'upper'); return; }
+        case 'zap': { const c = W.chars[e.s]; if (c) { flash = 0.22; flashP = [c.x + Math.sin(c.yaw), c.y + 1.3, c.z + Math.cos(c.yaw)]; burst('zap', flashP[0], flashP[1], flashP[2], 14); if (crewO[e.s]) once(crewO[e.s], 'zap', 'upper'); } if (c) A.play('zap', [c.x, c.y + 1.2, c.z], 0.8); return; }
+        case 'hit': { const en = W.ents[e.e], o = entO[e.e]; if (en) { A.thud([en.x, (en.y || 0) + 1, en.z], 0.6); const c = W.chars[e.s], d = c ? [Math.sin(c.yaw) * 1.4, Math.cos(c.yaw) * 1.4] : null; burst(en.k === 'shade' ? 'dust' : 'blood', en.x, (en.y || 0) + 1.15, en.z, 16, d); if (o && en.alive) once(o, 'hurt'); if (e.s === myS && L.fx) shake = Math.max(shake, 0.10 * L.fx()); } if (e.s === myS) api.buzz(18, 'hit'); return; }
+        case 'stun': { const en = W.ents[e.e]; if (en) burst('spark', en.x, (en.y || 0) + 1.2, en.z, 12); if (e.s === myS) note('기절시킴'); return; }
+        case 'kill': { if (e.s === myS) note(D.ENT[e.ek][0] + ' 쓰러뜨림', 'good'); return; }
+        case 'hurt': { const vc = W.chars[e.s]; if (vc) { if (e.s !== myS) { burst('blood', vc.x, vc.y + 1.2, vc.z, 12); if (crewO[e.s]) once(crewO[e.s], 'hurt', 'upper'); } else vDo('v_hurt'); if (Math.random() < 0.6) stain(vc.x + Math.random() * 0.6 - 0.3, D.groundY(W.F, vc.x, vc.z, vc.f), vc.z + Math.random() * 0.6 - 0.3); }
+          if (e.s === myS) { hurtA = Math.min(1, hurtA + 0.6); api.buzz(60, 'hit'); A.thud(null, 0.5); try { if (L.fx && L.fx() > 0) shake = 0.25 * L.fx(); } catch (x) {} }
+          return;
+        }
+        case 'die': { burst('blood', e.x, posY(e.f) + 0.2, e.z, 26); stain(e.x, D.groundY(W.F, e.x, e.z, e.f), e.z, 1); if (e.s === myS) dieT = 2.2;
+          logLine('— 생체 신호 끊김: ' + nm(e.s), 's');
+          if (e.s === myS) { note('신호 끊김', 'bad'); A.play('fall', null, 0.8); A.noise(1.6, 0.15, 3000, 600, null, 0.2, 'bandpass', 0.7); api.buzz(120, 'alert'); plExit(); specS = -1; }
+          else A.play('fall', [e.x, posY(e.f), e.z], 0.6, 1, occOf(e.x, e.z, e.f));
+          return;
+        }
+        case 'tp': { if (e.s === myS && me) { me.x = e.x; me.z = e.z; me.f = e.f; me.y = D.groundY(W.F, e.x, e.z, e.f); me.climb = 1.1; } A.play('fsm', null, 0.5); return; }
+        case 'bat': { if (e.s === myS) { note('배터리 소진', 'bad'); if (me) me.light = 0; } return; }
+        case 'ladder': { const hh = W.holes[e.h]; if (hh) A.play('metal', [hh.x, -1, hh.z], 0.8); note('사다리 설치'); return; }
+        case 'depart': { A.play('horn', null, 0.5); return; }
+        case 'snd': {
+          if (e.snd === 'slow') { A.play('rumble', null, 0.9, 0.6); A.thud(null, 0.8); note('건물 깊은 곳에서 낮은 진동', 'bad'); return; }
+          const p = [e.x, posY(e.f, null) + 0.8, e.z], oc = occOf(e.x, e.z, e.f);
+          const near = Math.hypot(e.x - cam.position.x, e.z - cam.position.z);
+          if (near > 40) return;
+          switch (e.snd) {
+            case 'breath': A.breath(p, oc); break;
+            case 'ear': A.chirp(p, oc); break;
+            case 'bite': A.bite(p, oc); entDo('ear', e.x, e.z, 'bite'); break;
+            case 'echo': A.garble(p, oc); break;
+            case 'hang': A.play('creak', p, 0.9, 0.5, oc); A.noise(0.5, 0.3, 400, 120, p, 0, 'lowpass', 1, oc); break;
+            case 'growl': A.growl(p, oc); break;
+            case 'roar': A.roar(p, oc); break;
+            case 'thump': A.thud(p, 1, oc); entDo('warden', e.x, e.z, 'attack'); break;
+            case 'shade': entDo('shade', e.x, e.z, 'hit'); A.noise(0.7, 0.25, 900, 200, p, 0, 'bandpass', 1, oc); break;
+            case 'slowstep': A.thud(p, 0.9, oc); break;
+          }
+          return;
+        }
+      }
+    }
+    let hurtA = 0, shake = 0;
+
+
+    /* ======================= 판 진행 ======================= */
+    function ensureWorld() {
+      if (!st || st.ph !== 'shift') return;
+      const k = st.rid + ':' + st.fac.seed;
+      if (k === wkey && W) return;
+      W = D.makeWorld(st, { host: isHost() });
+      W.isBot = (s) => isAI(s) || testBot();
+      W.k = k; wkey = k; DBG.W = W;
+      lastEv = 0; outbox = []; specS = -1;
+      const me = mineC();
+      yaw = 0; pit = -0.05; vLast = [yaw, pit]; bobPh = 0;
+      if (me) me.yaw = yaw;
+      buildWorld();
+      depotOut = []; dieT = 0; hurtA = 0;
+    }
+    /* 그리는 자리: 시뮬은 고정 걸음(초당 30) → 앞 걸음과 지금 걸음 사이를 acc / DT로 이어 그림. 그대로 그리면 60Hz에서도 두 프레임에 한 번만 움직여 화면이 덜컹거림. 판정은 x · y · z 그대로 */
+    function lerpPose(o, a) {
+      if (a >= 1 || o.ox == null || Math.abs(o.x - o.ox) + Math.abs(o.z - o.oz) > 1.5 || Math.abs(o.y - o.oy) > 1) { o.rx = o.x; o.ry = o.y; o.rz = o.z; o.ryaw = o.yaw; return; }
+      o.rx = o.ox + (o.x - o.ox) * a; o.ry = o.oy + (o.y - o.oy) * a; o.rz = o.oz + (o.z - o.oz) * a; o.ryaw = o.oyaw + ad(o.yaw, o.oyaw) * a;
+    }
+    function poseTick() {
+      if (!W) return;
+      const a = st && st.ph === 'shift' ? clamp(acc / D.DT, 0, 1) : 1, host = isHost();
+      for (const c of W.chars) lerpPose(c, controlledHere(c.s) ? a : 1);
+      for (const e of W.ents) lerpPose(e, host ? a : 1);
+    }
+    function simTick(dt) {
+      if (!W || !st || st.ph !== 'shift') return;
+      acc += dt;
+      const maxSteps = Math.ceil(0.35 * SPD() / D.DT) + 3;
+      let steps = Math.floor(acc / D.DT); if (steps > maxSteps) { steps = maxSteps; acc = 0; } else acc -= steps * D.DT;
+      const myS = mySeat(), meHum = myS >= 0 && humanHere(myS);
+      for (let i = 0; i < steps; i++) {
+        for (const c of W.chars) if (controlledHere(c.s)) { c.ox = c.x; c.oy = c.y; c.oz = c.z; c.oyaw = c.yaw; }
+        if (isHost()) for (const e of W.ents) { e.ox = e.x; e.oy = e.y; e.oz = e.z; e.oyaw = e.yaw; }
+        if (meHum) { const c = W.chars[myS]; if (c && c.alive && W.t >= 0) D.moveChar(W, c, readInput(D.DT), D.DT); else if (c) { c.yaw = yaw; c.pit = pit; } }
+        if (isHost()) {
+          for (const c of W.chars) { if (c.s === myS && meHum) continue; if (!botHere(c.s)) continue; const lv = (api.players[c.s] && api.players[c.s].lv) || 2; const inp2 = D.aiInput(W, c, lv, W.bots[c.s]); D.moveChar(W, c, inp2, D.DT); }
+          const why = D.hostTick(W, D.DT);
+          if (why && sentSeq !== st.seq) { sentSeq = st.seq; const s2 = D.endShift(st, W, why); saveSeen(); api.setState(s2); break; }
+        } else W.t += D.DT;
+      }
+    }
+    function saveSeen() { try { const s = D.seenStore(); let ch = false; for (const k in (W.seenMe || {})) if (!s[k]) { s[k] = 1; ch = true; } if (ch) localStorage.setItem('salvage.seen', JSON.stringify(s)); } catch (e) {} }
+    let seenT = 0;
+    function seenTick(dt) {   // 도감: 내 화면에 보인 개체 기록
+      seenT -= dt; if (seenT > 0 || !W) return; seenT = 0.5;
+      const c = mineC() || specC(); if (!c) return;
+      W.seenMe = W.seenMe || {};
+      const anyLit = (e) => W.chars.some((q) => D.litBy(W, q, e.x, e.z, e.f));
+      for (const e of W.ents) {
+        if (!e.alive || e.f !== c.f || W.seenMe[e.k]) continue;
+        const d = Math.hypot(e.x - cam.position.x, e.z - cam.position.z);
+        if (d > 18 || !D.inView({ x: cam.position.x, z: cam.position.z, yaw }, e.x, e.z, 0.7) || !D.los(W, c.f, cam.position.x, cam.position.z, e.x, e.z)) continue;
+        if (d < 5 || anyLit(e)) { W.seenMe[e.k] = 1; saveSeen(); }
+      }
+    }
+    // 단계 표시 · 호스트 진행
+    function phaseTick(rdt) {
+      if (!st) return;
+      if (phaseSeq !== st.seq) {
+        const prevPh = phaseSeqPh; phaseSeq = st.seq; phaseSeqPh = st.ph;
+        if (st.ph !== prevPh) { phaseT = 0; onPhase(prevPh); }
+        if (st.ph === 'depot') { termDirty = true; if (st.msg && st.msg[0] !== mySeat()) termMsg(st.msg); }
+      }
+      phaseT += rdt * SPD();
+      if (!isHost()) return;
+      if (st.ph === 'report' && phaseT > 7 && sentSeq !== st.seq) { sentSeq = st.seq; api.setState(Object.assign({}, st, { ph: 'depot', seq: st.seq + 1 })); }
+      else if (st.ph === 'depot' && sentSeq !== st.seq) {
+        const humans = [...Array(st.n).keys()].filter((s) => !isAI(s) && !(testBot()));
+        if (!humans.length) {
+          if (phaseT > 1.0 && !st._bot) { st = Object.assign({}, D.depotBots(st), { _bot: 1, seq: st.seq + 1 }); api.setState(st); }
+          else if (phaseT > 2.6 && st._bot) { sentSeq = st.seq; api.setState(D.leaveDepot(st)); }
+        } else if (humans.every((s) => st.ready[s])) { sentSeq = st.seq; api.setState(D.leaveDepot(st)); }
+      }
+    }
+    let phaseSeqPh = '';
+    function onPhase(prev) {
+      term.clear(); if (st.ph === 'depot') { termDirty = true; A.beep(true); } else term.hide();
+      if (st.ph !== 'shift') { plExit(); if (wheel.on) wheel.close(false); if (map.on) map.toggle(false); }
+      if (st.ph === 'shift') {
+        const [nq, per] = D.CONTRACT[st.opts.contract], site = D.SITES[st.fac.site];
+        hud.card('<h3>' + site.nm + '<small>' + site.code + '-' + String(st.fac.seed % 97).padStart(2, '0') + '동</small></h3><p>교대 <b>' + (st.sh + 1) + ' / ' + per + '</b>' + (nq > 1 ? ' · 할당 ' + (st.cyc + 1) + ' / ' + nq + '회차' : '') + ' · 할당까지 <b>' + Math.max(0, st.quota - st.sold - st.hold.reduce((a, q) => a + q[1], 0)) + '</b><br>18:00에 트럭 출발. 짐칸 밖에 있으면 낙오.<br>날씨 <b>' + D.WX[W.wx][0] + '</b> · ' + D.WX[W.wx][1] + (W.term ? '<br>조건 <b>' + D.TERMS[W.term.k][0] + '</b> · ' + D.termText(st, st.fac) + ' <b>±' + D.termPay(st) + '</b>' : '') + '</p>', 9);
+        A.play('engine', null, 0.35, 0.8); keysT = !L.debug.noTut && mySeat() >= 0 && !touch && D.store.get('tip', '') !== '2' ? 20 : 0; if (keysT) D.store.set('tip', '2');
+        if (touch && !L.debug.noTut && D.store.get('tip', '') !== '2') { D.store.set('tip', '2'); logLine('왼쪽 아래 끌기: 이동 · 끝까지 밀면 달리기', 'd'); logLine('오른쪽 끌기: 시점', 'd'); }
+      }
+      if (st.ph === 'report' && st.rep) { term.report(st.rep); A.play('engine', null, 0.5, 0.9); if (W) { clearWorld(); W = null; wkey = ''; } for (const s of spots) s.intensity = 0; for (const c of cones) c.visible = false; }
+      void prev;
+    }
+
+    /* ======================= 트럭 단말(판매 · 구매 · 출발) ======================= */
+    const term = window.SALVAGE_TERM.make(X);
+    let termDirty = true, depotOut = [], depotSeq = 1;
+    function depotSend(rq) {
+      const s = mySeat(); if (s < 0) return;
+      if (isHost()) { const s2 = D.depotAct(st, s, rq); if (s2) { st = s2; api.setState(st); } }
+      else { depotOut.push([depotSeq++].concat(rq)); pubT = 0; }
+      A.beep(false);
+    }
+    function termMsg(m) { if (!m) return; if (m[1] === 'sell') logLine('[단말] ' + nm(m[0]) + ': 판매 ' + m[3] + '개 · ' + m[2], 's'); else if (m[1] === 'buy') logLine('[단말] ' + nm(m[0]) + ': 구매 ' + (D.TOOLS[m[2]] ? D.TOOLS[m[2]][0] : D.UPG[m[2]][0]), 's'); }
+    /* ======================= 카메라 ======================= */
+    function camTick(dt, tnow) {
+      if (!W || !st || st.ph !== 'shift') {
+        // 단말 화면 뒤: 트럭 안 정지 화면 대신 어둡게
+        cam.position.set(0, 50, 0); return;
+      }
+      const c = mineC(), qc = specCam(); hud.camView(qc ? W.F.zones[qc.z - 1].nm + ' · ' + qc.nm : '');
+      if (qc) { const sw = Math.sin(tnow * 0.35 + qc.r) * 0.55; cam.position.set(qc.x, qc.y, qc.zz); cam.rotation.set(-0.42, qc.yaw + Math.PI + sw, 0); cam.updateMatrixWorld(); A.listener(cam); outK += (0 - outK) * Math.min(1, dt * 4); scene.fog.density = 0.05; sky.visible = false; return; }
+      const sc = specC(), v = c && c.alive ? c : sc;
+      if (!v) { cam.position.set(W.F.truck.x, 3, W.F.truck.z + 6); cam.rotation.set(-0.2, Math.PI, 0); return; }
+      const own = c && c.alive;
+      if (c && !c.alive && dieT > 0) { dieT -= dt; const k = 1 - clamp(dieT / 2.2, 0, 1), f = Math.min(1, k * 2.4), gy = D.groundY(W.F, c.x, c.z, c.f); cam.position.set(c.x, lerp(c.y + D.EYE, gy + 0.22, f * f), c.z); cam.rotation.set(pit * (1 - f) + f * 0.25, yaw + Math.PI, f * 1.25); cam.updateMatrixWorld(); A.listener(cam); return; }
+      if (!own) { v._sy = v._sy == null ? v.yaw : v._sy + ad(v.yaw, v._sy) * Math.min(1, dt * 8); v._sp = (v._sp || 0) + ((v.pit || 0) - (v._sp || 0)) * Math.min(1, dt * 8); }
+      const eye = (v.cr ? D.EYE_C : D.EYE) + (v.climb > 0 ? -0.6 * Math.sin(v.climb / 1.1 * Math.PI) : 0);
+      const sp = Math.hypot(v.vx || 0, v.vz || 0);
+      bobPh += dt * sp * 2.1;
+      const bob = Math.sin(bobPh * 2) * 0.035 * Math.min(1, sp / 4) * (L.fx ? L.fx() : 1);
+      let gx = 0, gy = 0;
+      shPh += dt;   // 프레임마다 무작위로 튀면(60~144Hz 잡음) 눈이 아픔 → 같은 크기의 부드러운 떨림
+      if (shake > 0) { shake -= dt; gx = Math.sin(shPh * 41) * shake * 0.15; gy = Math.sin(shPh * 53 + 1.3) * shake * 0.15; }
+      if (c && c.grab >= 0) { gx += Math.sin(shPh * 23) * 0.012 + Math.sin(shPh * 37 + 2) * 0.008; gy += Math.sin(shPh * 29 + 1) * 0.012 + Math.sin(shPh * 43) * 0.008; }
+      cam.position.set(v.rx, v.ry + eye + bob, v.rz);
+      cam.rotation.set((own ? pit : v._sp) + gy, (own ? yaw : v._sy) + Math.PI + gx, 0);
+      cam.updateMatrixWorld();
+      A.listener(cam);
+      // 실내/실외 빛 · 안개
+      const ind = D.indoor(W.F, v.x, v.z, v.f);
+      outK += ((ind ? 0 : 1) - outK) * Math.min(1, dt * 1.5);
+      scene.fog.density = 0.055 - outK * (0.030 - ({ fog: 0.075, snow: 0.03, rain: 0.014, storm: 0.014 }[W.wx] || 0));
+      sky.visible = outK > 0.02;
+      // 발소리(모두)
+      for (const q of W.chars) {
+        if (!q.alive) continue;
+        const s2 = Math.hypot(q.vx || 0, q.vz || 0);
+        q._ft = (q._ft || 0) - dt * s2;
+        if (q._ft <= 0 && s2 > 0.5) {
+          q._ft = q.run ? 1.6 : 1.3;
+          const mine = q === v, inT = D.inTruck(W.F, q.x, q.z, q.f), F = W.F, rr = D.roomAt(F, q.x, q.z, q.f), stair = rr >= 0 && F.rooms[rr].m === 'stair';
+          const kind = inT || stair ? 'fsg' : (rr >= 0 && (F.rooms[rr].m === 'boiler' || F.rooms[rr].m === 'turb')) ? 'fsm' : 'fsc';
+          const vol = (q.cr ? 0.12 : q.run ? 0.75 : 0.42) * (mine ? 0.7 : 1);
+          A.play(kind, mine ? null : [q.x, q.y + 0.1, q.z], vol, q.kg > 25 ? 0.85 : 1, mine ? 0 : occOf(q.x, q.z, q.f));
+        }
+      }
+      void tnow;
+    }
+    let bobPh = 0, outK = 1, shPh = 0;
+
+    /* ======================= 프레임 ======================= */
+    let tnow0 = 0;
+    function frame(now) {
+      if (dead) return;
+      raf = requestAnimationFrame(frame);
+      const rdt = Math.min(0.1, (now - (last || now)) / 1000); last = now;
+      if (!ready || !st) return;
+      FL.tick(rdt);
+      const dt = rdt * SPD();
+      tnow0 += rdt;
+      if (!paused) {
+        if (W && st.ph === 'shift') { simTick(dt); }
+        pollNet(rdt); if (api.online && W) smoothRemote(rdt);
+        publish(rdt);
+        phaseTick(rdt);
+      }
+      if (W && st.ph === 'shift') {
+        // 사건(호스트는 자기 세계에서)
+        if (isHost()) for (const e of W.ev) if (e.id > lastEv) { lastEv = e.id; onEvent(e); }
+        for (const f of W.fx) { if (f[0] === 'fall' && f[1] === mySeat()) { A.play('fall', null, 0.7); note('아래층으로 떨어짐', 'bad'); api.buzz(50, 'hit'); } }
+        W.fx.length = 0;
+        syncItems(rdt); WD.tick(rdt, tnow0, cam, curF());
+        ctxTick(); WX.tick(rdt, W, cam, outK, vh); alarmTick(rdt);
+        if (inp.eHold && ctxT && ctxT.hold && !inp.eFired) { inp.eT += rdt; if (inp.eT > 1.2) fireCtx(); }
+        if (leverArm > 0) leverArm -= rdt;
+        if (scanCD > 0) scanCD -= rdt;
+        map.explore(mineC() || specC());
+        seenTick(rdt);
+      }
+      if (selLocalT > 0) selLocalT -= rdt; if (lightLocalT > 0) lightLocalT -= rdt;
+      poseTick();
+      camTick(rdt, tnow0);
+      if (W && st.ph === 'shift') { lightTick(rdt); entTick(rdt); crewTick(rdt); vmTick(rdt); markTick(rdt); partTick(rdt); for (const m of stains) if (m.userData.gr != null && m.userData.gr < 1) { m.userData.gr = Math.min(1, m.userData.gr + rdt * 0.35); m.scale.setScalar(0.15 + 0.85 * Math.sqrt(m.userData.gr)); } }
+      // 위험 신호: 체력 낮음 → 심장 박동
+      const c = mineC();
+      if (c && c.alive && W && st.ph === 'shift') { if (c.hp < 45) { hbT -= rdt; if (hbT <= 0) { hbT = c.hp < 25 ? 0.7 : 1.0; A.heart(c.hp < 25 ? 1 : 0.6); } } }
+      hurtA = Math.max(0, hurtA - rdt * 0.8); hud.blood.style.opacity = String(Math.max(hurtA, c && c.alive && c.hp < 30 ? 0.35 : 0, c && c.grab >= 0 ? 0.6 : 0));
+      hudT -= rdt; if (hudT <= 0) { hudT = 1 / 10; if (keysT > 0) keysT -= 0.1; hud.tick({ keys: keysT > 0 }); hud.prompt(st.ph === 'shift' && ctxT ? ctxT.t : ''); const c2 = mineC(), sh = touch && st.ph === 'shift' && c2 && c2.alive; ctlWrap.style.display = touch && st.ph === 'shift' && !map.on ? '' : 'none'; for (const b of [bE, bQ, bR, bF, bS, bC]) b.style.display = sh ? '' : 'none'; if (sh) { bE.textContent = ctxT ? { pick: '줍기', help: '같이 들기', unhelp: '손 놓기', door: '문', climb: '오르기', load: '싣기', lever: '출발', zone: '전력', lift: '승강기', alarm: '끄기' }[ctxT.k] || '상호작용' : '상호작용'; bE.classList.toggle('off', !ctxT || ctxT.k === 'none'); bC.classList.toggle('on', inp.crT); bF.classList.toggle('on', !!c2.light); const it = D.selItem(W, c2); bR.textContent = it && D.TOOLS[it.k] && c2.hold < 0 ? { shovel: '휘두르기', stun: '방전', hack: '해킹', ladder: '설치', flash: '켜기', pro: '켜기', scan: '스캔', walkie: '무전' }[it.k] || '도구' : '도구'; bR.classList.toggle('off', !(it && D.TOOLS[it.k]) || c2.hold >= 0); } if (map.on && st.ph === 'shift') map.draw(); }
+      hud.frame(rdt); if (termDirty && st.ph === 'depot') { termDirty = false; term.depot(); }
+      // 배경 소리
+      if (A.ac && W && st.ph === 'shift') { const ind = outK < 0.5; A.loop('amb', ind ? 0.16 : 0.03); A.loop('rumble', ind ? 0.05 : 0.12); }
+      else if (A.ac) { A.loop('amb', 0); A.loop('rumble', 0.04); A.setHum(0); }
+      if (st.ph === 'shift' && W) gfx.render(scene, cam);
+    }
+    let hbT = 0, hudT = 0, alT = 0;
+    const WX = window.SALVAGE_WX.make(THREE, scene, D, low); WX.thunder = (d, k) => { A.noise(2.2, 0.16 + 0.12 * k, 260, 40, null, d, 'lowpass', 0.7); };
+    function alarmTick(dt) { sky.material.uniforms.bot.value.setRGB(0.04 + WX.flash * 0.5, 0.05 + WX.flash * 0.55, 0.058 + WX.flash * 0.62); if (!W.alarm) return; alT -= dt; if (alT <= 0) { alT = 1.2; const p = [W.alarm.x, -W.alarm.f * D.FH + 2.3, W.alarm.z], o = occOf(p[0], p[2], W.alarm.f); A.tone('square', 620, 470, 0.5, 0.16, p, 0, o); A.tone('square', 470, 620, 0.5, 0.16, p, 0.55, o); } }
+
+    /* ======================= 시작 ======================= */
+    const onResize = () => { layout(); if (st && st.ph === 'depot') termDirty = true; if (map.on) map.draw(); };
+    window.addEventListener('resize', onResize);
+    layout();
+    const onBlur = () => { inp.eHold = false; };
+    window.addEventListener('blur', onBlur);
+    function start() {
+      if (warming || ready) return; warming = true; hooks.progress(0.6, '모형 읽는 중');
+      gfx.loadAtlas().then(() => { AC = window.SALVAGE_ACTORS.make(gfx); hooks.progress(0.8, '시설 짓는 중'); return new Promise((r) => setTimeout(r, 30)); }).then(() => {
+        if (dead) return; ensureWorld(); layout();
+        if (W) { poseTick(); camTick(0.016, 0); syncItems(0); lightTick(0.016); entTick(0.016); crewTick(0.016); vmTick(0.016); for (const c of cones) c.visible = true; try { gfx.render(scene, cam); } catch (e) { console.error(e); } }
+        ready = true; hooks.ready(); A.init(); phaseSeq = -1; last = 0;
+      }).catch((e) => { console.error(e); hooks.progress(1, '3D 모형을 불러오지 못했어요. (' + (e && e.message || e) + ')'); });
+    }
+    raf = requestAnimationFrame(frame);
+
+    return {
+      update(s) {
+        if (!s) return;
+        const prev = st;
+        st = s;
+        if (prev && prev.ph === 'depot' && s.ph === 'depot' && s.msg && (!prev.msg || s.seq !== prev.seq) && s.msg[0] !== mySeat()) termMsg(s.msg);
+        if (s.ph === 'depot') termDirty = true;
+        if (!ready) { start(); return; }
+        ensureWorld();
+      },
+      pause() { paused = true; plExit(); A.mute(true); }, resume() { paused = false; last = 0; A.mute(false); FL.kick(); },
+      saveState() { return st && st.ph === 'depot' ? { d: 1 } : false; },
+      loadState() {},
+      destroy() {
+        dead = true; cancelAnimationFrame(raf);
+        window.removeEventListener('resize', onResize); window.removeEventListener('blur', onBlur); window.removeEventListener('keydown', onKeyAny, true);
+        FL.destroy();
+        plExit();
+        for (const f of offs) try { f(); } catch (e) {}
+        clearWorld();
+        A.close(); WX.dispose();
+        gfx.dispose();
+        wrap.remove();
+      },
+    };
+  };
+  window.SV_VIEW = V;
+})();
